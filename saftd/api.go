@@ -1,0 +1,281 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"reflect"
+	"runtime/debug"
+	"strings"
+	"time"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humago"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/opengovpt/saft"
+)
+
+func version() string {
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" {
+		return bi.Main.Version
+	}
+	return "(devel)"
+}
+
+const instructions = `These tools inspect, validate, summarize, build and verify Portugal's SAF-T (PT) 1.04_01 (Portaria n.º 302/2016) XML audit files.
+
+All operations run locally and never transmit data to AT or any external service. Use saft_list_codes and saft_get_list to inspect official SAF-T (PT) code tables (tax accounting bases, VAT exemption M-codes, document types, payment mechanisms). Use saft_validate to check XSD structure, XSD 1.1 assertions, keyref integrity and header-total reconciliation. Use saft_summarize for exact rational-arithmetic VAT and document totals. Use saft_verify_hashes with the billing software's RSA public key to verify Portaria n.º 363/2010 signature chains.
+
+SAF-T files contain sensitive company ledgers, NIFs and customer records: show the user only what their task needs.`
+
+// maxBody allows monthly SAF-T XML files up to 16 MiB over HTTP and MCP.
+const maxBody = 16 << 20
+
+// Never echo input values in validation errors (may contain NIFs or full SAF-T XML).
+func init() {
+	huma.DefaultArrayNullable = false
+	newError := huma.NewError
+	huma.NewError = func(status int, msg string, errs ...error) huma.StatusError {
+		for _, e := range errs {
+			var d *huma.ErrorDetail
+			if errors.As(e, &d) {
+				d.Value = nil
+			}
+		}
+		return newError(status, msg, errs...)
+	}
+}
+
+type service struct {
+	token string
+	mux   *http.ServeMux
+	api   huma.API
+	mcp   *mcp.Server
+	log   *slog.Logger
+}
+
+func newService(token string, log *slog.Logger) (*service, http.Handler) {
+	mux := http.NewServeMux()
+	cfg := huma.DefaultConfig("saftd", version())
+	cfg.Info.Description = "Local HTTP API (OpenAPI) and MCP server for Portugal's SAF-T (PT) 1.04_01 (Portaria n.º 302/2016): validate XML, reconcile totals, summarize VAT, verify Portaria n.º 363/2010 RSA-SHA1 hash chains, and build schema-valid SAF-T files."
+	cfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
+		"bearer": {Type: "http", Scheme: "bearer"},
+	}
+	cfg.Security = []map[string][]string{{"bearer": {}}}
+	api := humago.New(mux, cfg)
+
+	s := &service{
+		token: token,
+		mux:   mux,
+		api:   api,
+		mcp: mcp.NewServer(&mcp.Implementation{Name: "saftd", Version: version()},
+			&mcp.ServerOptions{Instructions: instructions}),
+		log: log,
+	}
+
+	s.api.UseMiddleware(s.authMiddleware)
+	s.registerRoutes()
+
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.mcp }, nil)
+	mux.Handle("/mcp", s.requireToken(mcpHandler))
+
+	return s, s.logging(mux)
+}
+
+func (s *service) authMiddleware(ctx huma.Context, next func(huma.Context)) {
+	if ctx.Operation() == nil {
+		next(ctx)
+		return
+	}
+	if !tokenMatch(bearerToken(ctx.Header("Authorization")), s.token) {
+		huma.WriteErr(s.api, ctx, http.StatusUnauthorized, "valid bearer token required")
+		return
+	}
+	next(ctx)
+}
+
+func (s *service) requireToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !tokenMatch(bearerToken(r.Header.Get("Authorization")), s.token) {
+			http.Error(w, "valid bearer token required", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *service) logging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rw := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rw, r)
+		s.log.Info("http", "method", r.Method, "path", r.URL.Path, "status", rw.status, "dur", time.Since(start).Round(time.Millisecond))
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func bearerToken(hdr string) string {
+	tok, ok := strings.CutPrefix(hdr, "Bearer ")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(tok)
+}
+
+func tokenMatch(got, want string) bool {
+	if want == "" || len(got) != len(want) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+func add[I, O any](s *service, op huma.Operation, run func(context.Context, *I) (*O, error)) {
+	op.MaxBodyBytes = maxBody
+	huma.Register(s.api, op, func(ctx context.Context, in *I) (*O, error) {
+		out, err := run(ctx, in)
+		return out, s.httpError(err)
+	})
+
+	t := reflect.TypeFor[I]()
+	body, hasBody := t.FieldByName("Body")
+	if hasBody {
+		t = body.Type
+	}
+	reg := s.api.OpenAPI().Components.Schemas
+	inHint, outHint := op.OperationID+"Request", op.OperationID+"Response"
+	rules := reg.Schema(t, false, inHint)
+	result, _ := reflect.TypeFor[O]().FieldByName("Body")
+
+	destructive, openWorld := false, false
+	s.mcp.AddTool(&mcp.Tool{
+		Name:         "saft_" + strings.ReplaceAll(op.OperationID, "-", "_"),
+		Title:        op.Summary,
+		Description:  op.Description,
+		InputSchema:  inlineSchema(reg, t, inHint),
+		OutputSchema: inlineSchema(reg, result.Type, outHint),
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			IdempotentHint:  true,
+			DestructiveHint: &destructive,
+			OpenWorldHint:   &openWorld,
+		},
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		in := new(I)
+		target := any(in)
+		if hasBody {
+			target = reflect.ValueOf(in).Elem().FieldByName("Body").Addr().Interface()
+		}
+		args := req.Params.Arguments
+		if len(args) == 0 || string(args) == "null" {
+			args = json.RawMessage("{}")
+		}
+		var raw any
+		if err := json.Unmarshal(args, &raw); err != nil {
+			return toolError(huma.Error400BadRequest("the arguments are not valid JSON")), nil
+		}
+		res := &huma.ValidateResult{}
+		huma.Validate(reg, rules, huma.NewPathBuffer(make([]byte, 0, 128), 0), huma.ModeWriteToServer, raw, res)
+		if len(res.Errors) > 0 {
+			return toolError(huma.Error422UnprocessableEntity("validation failed", res.Errors...)), nil
+		}
+		if err := json.Unmarshal(args, target); err != nil {
+			return toolError(huma.Error400BadRequest("the arguments do not fit the tool's input")), nil
+		}
+		out, err := run(ctx, in)
+		if err != nil {
+			return toolError(s.httpError(err)), nil
+		}
+		b := reflect.ValueOf(out).Elem().FieldByName("Body").Interface()
+		j, err := json.Marshal(b)
+		if err != nil {
+			return nil, err
+		}
+		return &mcp.CallToolResult{
+			Content:           []mcp.Content{&mcp.TextContent{Text: string(j)}},
+			StructuredContent: json.RawMessage(j),
+		}, nil
+	})
+}
+
+func toolError(err error) *mcp.CallToolResult {
+	text := err.Error()
+	var m *huma.ErrorModel
+	if errors.As(err, &m) {
+		if b, e := json.Marshal(m); e == nil {
+			text = string(b)
+		}
+	}
+	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: text}}}
+}
+
+func (s *service) httpError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var se huma.StatusError
+	if errors.As(err, &se) {
+		return err
+	}
+	var problems saft.Problems
+	if errors.As(err, &problems) {
+		details := make([]error, len(problems))
+		for i, p := range problems {
+			details[i] = &huma.ErrorDetail{Location: p.Field, Message: p.Message}
+		}
+		return huma.Error422UnprocessableEntity("SAF-T (PT) 1.04_01 validation failed", details...)
+	}
+	return huma.Error400BadRequest(fmt.Sprintf("invalid SAF-T input: %v", err))
+}
+
+func inlineSchema(reg huma.Registry, t reflect.Type, hint string) map[string]any {
+	var m map[string]any
+	b, _ := json.Marshal(reg.Schema(t, false, hint))
+	_ = json.Unmarshal(b, &m)
+	defs := reg.Map()
+	var walk func(any) any
+	walk = func(v any) any {
+		switch x := v.(type) {
+		case map[string]any:
+			if ref, ok := x["$ref"].(string); ok {
+				if d, ok := defs[strings.TrimPrefix(ref, "#/components/schemas/")]; ok {
+					var dm map[string]any
+					b, _ := json.Marshal(d)
+					_ = json.Unmarshal(b, &dm)
+					return walk(dm)
+				}
+			}
+			for k, e := range x {
+				x[k] = walk(e)
+			}
+			return x
+		case []any:
+			for i, e := range x {
+				x[i] = walk(e)
+			}
+			return x
+		}
+		return v
+	}
+	walk(m)
+	return m
+}

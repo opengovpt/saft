@@ -1,0 +1,7 @@
+// The library and saftd, developed together: saftd builds against the library beside it.
+go 1.26.0
+
+use (
+	.
+	./saftd
+)

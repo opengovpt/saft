@@ -2,15 +2,16 @@
 // Standard Audit File for Tax Purposes (Portaria n.º 302/2016,
 // namespace urn:OECD:StandardAuditFile-Tax:PT_1.04_01).
 //
-// It reads UTF-8 and Windows-1252 / ISO-8859-1 SAF-T XML files, validates every XSD rule
-// (including XSD 1.1 assertions, unique keys and keyref referential integrity), verifies
-// Portaria n.º 363/2010 RSA-SHA1 document signature chains, computes exact integer-cent
-// fiscal and VAT summaries, and writes schema-valid SAF-T (PT) 1.04_01 XML.
+// It reads UTF-8, Windows-1252, ISO-8859-1 and ISO-8859-15 SAF-T XML files, validates every XSD
+// rule (including XML structure, XSD 1.1 assertions, unique keys and keyref referential integrity),
+// verifies Portaria n.º 363/2010 RSA-SHA1 document signature chains, computes exact
+// rational-arithmetic fiscal and VAT summaries, and writes schema-valid SAF-T (PT) 1.04_01 XML.
 package saft
 
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -32,6 +33,13 @@ const (
 	DefaultMaxReadBytes int64 = 64 << 20
 )
 
+var (
+	// ErrTooLarge is returned by Read / ReadLimit when the input exceeds the configured byte limit.
+	ErrTooLarge = errors.New("saft: XML exceeded size limit")
+	// ErrMalformedXML is returned by Read / ReadLimit when the input is not well-formed XML or cannot be decoded.
+	ErrMalformedXML = errors.New("saft: malformed XML")
+)
+
 // Problem names one validation error found on a SAF-T file.
 type Problem struct {
 	Field   string `json:"field"`
@@ -45,7 +53,7 @@ func (p Problem) Error() string {
 	return p.Field + ": " + p.Message
 }
 
-// Problems is the list of every validation error returned by Check.
+// Problems is the list of every validation error returned by Check (capped at MaxProblems).
 type Problems []Problem
 
 func (ps Problems) Error() string {
@@ -57,6 +65,13 @@ func (ps Problems) Error() string {
 }
 
 func (ps *Problems) add(field, msg string) {
+	if len(*ps) > MaxProblems {
+		return
+	}
+	if len(*ps) == MaxProblems {
+		*ps = append(*ps, Problem{Message: fmt.Sprintf("additional problems omitted (limit %d)", MaxProblems)})
+		return
+	}
 	*ps = append(*ps, Problem{Field: field, Message: msg})
 }
 
@@ -83,8 +98,8 @@ func Find(list []Code, code string) (Code, bool) {
 	return Code{}, false
 }
 
-// Read parses a SAF-T (PT) 1.04_01 XML document (UTF-8, Windows-1252 or ISO-8859-1)
-// up to DefaultMaxReadBytes. Call af.Check() to validate the parsed AuditFile.
+// Read parses a SAF-T (PT) 1.04_01 XML document (UTF-8, Windows-1252, ISO-8859-1 or ISO-8859-15)
+// up to DefaultMaxReadBytes. Call af.Check() to validate both XML structure and field/business rules.
 func Read(r io.Reader) (*AuditFile, error) {
 	return ReadLimit(r, DefaultMaxReadBytes)
 }
@@ -99,14 +114,29 @@ func ReadLimit(r io.Reader, maxBytes int64) (*AuditFile, error) {
 		return nil, fmt.Errorf("saft: read XML: %w", err)
 	}
 	if int64(len(raw)) > maxBytes {
-		return nil, fmt.Errorf("saft: XML exceeded limit of %d bytes", maxBytes)
+		return nil, fmt.Errorf("%w (%d bytes)", ErrTooLarge, maxBytes)
 	}
+
+	// Pass 1: streaming structural check (O(depth) memory) catches wrong namespace, unknown/out-of-order
+	// elements, missing required zero-value elements, empty leaves, DOCTYPE, and trailing junk.
+	xmlProbs, err := validateXMLStructure(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMalformedXML, err)
+	}
+	// If the document is already saturated with structural errors (>MaxProblems), avoid
+	// allocating millions of broken Go structs during xml.Decode (OOM protection).
+	if len(xmlProbs) > MaxProblems {
+		return &AuditFile{xmlProblems: xmlProbs}, nil
+	}
+
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	dec.CharsetReader = charsetReader
 	var af AuditFile
 	if err := dec.Decode(&af); err != nil {
-		return nil, fmt.Errorf("saft: decode XML: %w", err)
+		// Sanitize decode error so sensitive XML values are not echoed back.
+		return nil, fmt.Errorf("%w: invalid element value or structure", ErrMalformedXML)
 	}
+	af.xmlProblems = xmlProbs
 	return &af, nil
 }
 
@@ -117,6 +147,7 @@ func Write(w io.Writer, af *AuditFile) error {
 		return Problems{{Field: "AuditFile", Message: "audit file is nil"}}
 	}
 	cp := *af
+	cp.xmlProblems = nil
 	if cp.Header.AuditFileVersion == "" {
 		cp.Header.AuditFileVersion = Version
 	}
@@ -144,12 +175,12 @@ func Write(w io.Writer, af *AuditFile) error {
 	return err
 }
 
-// charsetReader decodes Windows-1252 and ISO-8859-1 SAF-T exports into UTF-8 with zero external dependencies.
+// charsetReader decodes UTF-8, Windows-1252, ISO-8859-1 and ISO-8859-15 into UTF-8 with zero external dependencies.
 func charsetReader(charset string, input io.Reader) (io.Reader, error) {
 	switch strings.ToLower(strings.TrimSpace(charset)) {
 	case "utf-8", "utf8":
 		return input, nil
-	case "windows-1252", "cp1252", "iso-8859-1", "iso8859-1", "latin1", "latin-1":
+	case "windows-1252", "cp1252":
 		raw, err := io.ReadAll(input)
 		if err != nil {
 			return nil, err
@@ -162,7 +193,37 @@ func charsetReader(charset string, input io.Reader) (io.Reader, error) {
 			} else if c >= 0xA0 {
 				b.WriteRune(rune(c))
 			} else {
-				b.WriteRune(win1252High[c-0x80])
+				r := win1252High[c-0x80]
+				if r == 0 {
+					return nil, fmt.Errorf("invalid Windows-1252 byte 0x%02X", c)
+				}
+				b.WriteRune(r)
+			}
+		}
+		return strings.NewReader(b.String()), nil
+	case "iso-8859-1", "iso8859-1", "latin1", "latin-1":
+		raw, err := io.ReadAll(input)
+		if err != nil {
+			return nil, err
+		}
+		var b strings.Builder
+		b.Grow(len(raw) * 2)
+		for _, c := range raw {
+			b.WriteRune(rune(c))
+		}
+		return strings.NewReader(b.String()), nil
+	case "iso-8859-15", "iso8859-15", "latin9", "latin-9":
+		raw, err := io.ReadAll(input)
+		if err != nil {
+			return nil, err
+		}
+		var b strings.Builder
+		b.Grow(len(raw) * 2)
+		for _, c := range raw {
+			if r, ok := iso885915Diff[c]; ok {
+				b.WriteRune(r)
+			} else {
+				b.WriteRune(rune(c))
 			}
 		}
 		return strings.NewReader(b.String()), nil
@@ -171,10 +232,21 @@ func charsetReader(charset string, input io.Reader) (io.Reader, error) {
 	}
 }
 
-// Windows-1252 mapping for bytes 0x80..0x9F.
+// Windows-1252 mapping for bytes 0x80..0x9F (0 marks undefined bytes 0x81, 0x8D, 0x8F, 0x90, 0x9D).
 var win1252High = [32]rune{
-	0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
-	0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0xFFFD, 0x017D, 0xFFFD,
-	0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
-	0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFD, 0x017E, 0x0178,
+	0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+	0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0,
+	0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+	0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,
+}
+
+var iso885915Diff = map[byte]rune{
+	0xA4: 0x20AC, // €
+	0xA6: 0x0160, // Š
+	0xA8: 0x0161, // š
+	0xB4: 0x017D, // Ž
+	0xB8: 0x017E, // ž
+	0xBC: 0x0152, // Œ
+	0xBD: 0x0153, // œ
+	0xBE: 0x0178, // Ÿ
 }

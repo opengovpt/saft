@@ -5,7 +5,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"reflect"
@@ -33,7 +32,8 @@ All operations run locally and never transmit data to AT or any external service
 
 SAF-T files contain sensitive company ledgers, NIFs and customer records: show the user only what their task needs.`
 
-// maxBody allows monthly SAF-T XML files up to 16 MiB over HTTP and MCP.
+// maxBody caps HTTP JSON requests at 16 MiB. Over /mcp, the MCP Streamable HTTP
+// transport enforces its own 4 MiB ceiling, and the tool handler additionally enforces maxBody.
 const maxBody = 16 << 20
 
 // Never echo input values in validation errors (may contain NIFs or full SAF-T XML).
@@ -135,11 +135,11 @@ func (r *statusRecorder) Flush() {
 }
 
 func bearerToken(hdr string) string {
-	tok, ok := strings.CutPrefix(hdr, "Bearer ")
-	if !ok {
+	const prefix = "bearer "
+	if len(hdr) < len(prefix) || !strings.EqualFold(hdr[:len(prefix)], prefix) {
 		return ""
 	}
-	return strings.TrimSpace(tok)
+	return strings.TrimSpace(hdr[len(prefix):])
 }
 
 func tokenMatch(got, want string) bool {
@@ -167,11 +167,13 @@ func add[I, O any](s *service, op huma.Operation, run func(context.Context, *I) 
 	result, _ := reflect.TypeFor[O]().FieldByName("Body")
 
 	destructive, openWorld := false, false
+	inSchema := inlineSchema(reg, t, inHint)
+	stripReadOnlyProps(inSchema)
 	s.mcp.AddTool(&mcp.Tool{
 		Name:         "saft_" + strings.ReplaceAll(op.OperationID, "-", "_"),
 		Title:        op.Summary,
 		Description:  op.Description,
-		InputSchema:  inlineSchema(reg, t, inHint),
+		InputSchema:  inSchema,
 		OutputSchema: inlineSchema(reg, result.Type, outHint),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    true,
@@ -186,6 +188,9 @@ func add[I, O any](s *service, op huma.Operation, run func(context.Context, *I) 
 			target = reflect.ValueOf(in).Elem().FieldByName("Body").Addr().Interface()
 		}
 		args := req.Params.Arguments
+		if len(args) > maxBody {
+			return toolError(huma.Error413RequestEntityTooLarge("request body exceeds maximum allowed size")), nil
+		}
 		if len(args) == 0 || string(args) == "null" {
 			args = json.RawMessage("{}")
 		}
@@ -236,6 +241,15 @@ func (s *service) httpError(err error) error {
 	if errors.As(err, &se) {
 		return err
 	}
+	if errors.Is(err, context.Canceled) {
+		return huma.Error400BadRequest("request canceled")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return huma.Error408RequestTimeout("request timed out")
+	}
+	if errors.Is(err, saft.ErrTooLarge) {
+		return huma.Error413RequestEntityTooLarge("SAF-T XML exceeds maximum allowed size")
+	}
 	var problems saft.Problems
 	if errors.As(err, &problems) {
 		details := make([]error, len(problems))
@@ -244,7 +258,20 @@ func (s *service) httpError(err error) error {
 		}
 		return huma.Error422UnprocessableEntity("SAF-T (PT) 1.04_01 validation failed", details...)
 	}
-	return huma.Error400BadRequest(fmt.Sprintf("invalid SAF-T input: %v", err))
+	if errors.Is(err, saft.ErrMalformedXML) {
+		return huma.Error400BadRequest("invalid SAF-T XML: malformed syntax or structure")
+	}
+	// Never echo arbitrary raw error strings that could include XML input or sensitive fields.
+	return huma.Error400BadRequest("invalid SAF-T input")
+}
+
+// stripReadOnlyProps removes read-only top-level "$schema" from MCP input schemas.
+func stripReadOnlyProps(schema map[string]any) {
+	props, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return
+	}
+	delete(props, "$schema")
 }
 
 func inlineSchema(reg huma.Registry, t reflect.Type, hint string) map[string]any {

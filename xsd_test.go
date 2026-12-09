@@ -92,4 +92,57 @@ func TestTheSchema(t *testing.T) {
 		}
 		validate(t, buf.Bytes(), true)
 	})
+
+	t.Run("MaximalOptionalFieldsFile", func(t *testing.T) {
+		af := sampleIntegratedAuditFile(t, nil)
+		af.Header.BusinessName = "Exemplo Comercial"
+		af.Header.CompanyAddress.BuildingNumber = "10"
+		af.Header.CompanyAddress.StreetName = "Rua da Liberdade"
+		af.Header.CompanyAddress.Region = "Lisboa"
+		af.Header.Telephone = "+351210000000"
+		af.Header.Fax = "+351210000001"
+		af.Header.Email = "faturacao@exemplo.pt"
+		af.Header.Website = "https://exemplo.pt"
+		af.Header.HeaderComment = "Ficheiro de teste maximal"
+		af.MasterFiles.Customers[0].Contact = "Maria Silva"
+		af.MasterFiles.Customers[0].Email = "cliente@exemplo.pt"
+		inv := &af.SourceDocuments.SalesInvoices.Invoices[0]
+		inv.DocumentStatus.Reason = "Normal"
+		inv.Period = 3
+		inv.EACCode = "62010"
+		inv.ShipTo = &saft.ShippingPoint{
+			DeliveryIDs:  []string{"D-1"},
+			DeliveryDate: "2026-03-10",
+			WarehouseID:  "W1",
+			LocationID:   "L1",
+			Address:      &saft.Address{AddressDetail: "Av. da Republica 5", City: "Lisboa", PostalCode: "1050-185", Country: "PT"},
+		}
+		inv.ShipFrom = &saft.ShippingPoint{
+			DeliveryDate: "2026-03-10",
+			Address:      &saft.Address{AddressDetail: "Rua A 1", City: "Lisboa", PostalCode: "1000-001", Country: "PT"},
+		}
+		inv.MovementStartTime = "2026-03-10T09:00:00"
+		inv.MovementEndTime = "2026-03-10T10:00:00"
+		inv.Lines[0].OrderReferences = []saft.OrderReference{{OriginatingON: "ORD-1", OrderDate: "2026-03-09"}}
+		inv.Lines[0].ProductSerialNumber = &saft.ProductSerialNumber{SerialNumbers: []string{"SN-001"}}
+		inv.Lines[0].CustomsInformation = &saft.CustomsInformation{ARCNos: []string{"26PT00000000000000001"}, IECAmount: "0.00"}
+		inv.DocumentTotals.Currency = &saft.Currency{CurrencyCode: "USD", CurrencyAmount: "130.00", ExchangeRate: "1.05"}
+		inv.DocumentTotals.Settlements = []saft.Settlement{{SettlementDiscount: "Pronto", SettlementAmount: "0.00", SettlementDate: "2026-03-10"}}
+		inv.DocumentTotals.Payments = []saft.PaymentMethod{{PaymentMechanism: "TB", PaymentAmount: "123.00", PaymentDate: "2026-03-10"}}
+
+		var buf bytes.Buffer
+		if err := saft.Write(&buf, af); err != nil {
+			t.Fatalf("Write maximal: %v", err)
+		}
+		validate(t, buf.Bytes(), true)
+
+		// Round-trip Read + Check on maximal file must also succeed.
+		got, err := saft.Read(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatalf("Read maximal: %v", err)
+		}
+		if err := got.Check(); err != nil {
+			t.Fatalf("Check maximal: %v", err)
+		}
+	})
 }

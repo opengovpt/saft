@@ -1,4 +1,5 @@
 saftd/saftd
+go.work.sum
 *.xml
 *.pem
 .env

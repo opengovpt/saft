@@ -10,6 +10,7 @@ type AuditFile struct {
 	MasterFiles          MasterFiles           `xml:"MasterFiles" json:"masterFiles"`
 	GeneralLedgerEntries *GeneralLedgerEntries `xml:"GeneralLedgerEntries,omitempty" json:"generalLedgerEntries,omitempty"`
 	SourceDocuments      *SourceDocuments      `xml:"SourceDocuments,omitempty" json:"sourceDocuments,omitempty"`
+	xmlProblems          Problems
 }
 
 // Header is AuditFile.Header.

@@ -1,8 +1,13 @@
 package saft
 
-import "slices"
+import (
+	"slices"
+	"strings"
+)
 
 // Official SAF-T (PT) 1.04_01 code tables from AT's saftpt1.04_01.xsd (Portaria n.º 302/2016).
+// Exported slices are provided for inspection and iteration; internal validation uses immutable
+// lookup sets built at package init so mutating an exported slice cannot alter Check.
 
 var TaxAccountingBases = []Code{
 	{"C", "Contabilidade"},
@@ -218,46 +223,125 @@ var TaxExemptionCodes = []Code{
 	{"M99", "Não sujeito ou não tributado"},
 }
 
-var allLists = map[string][]Code{
-	"tax_accounting_bases":  TaxAccountingBases,
-	"taxonomy_references":   TaxonomyReferences,
-	"grouping_categories":   GroupingCategories,
-	"product_types":         ProductTypes,
-	"transaction_types":     TransactionTypes,
-	"source_billings":       SourceBillings,
-	"invoice_types":         InvoiceTypes,
-	"invoice_statuses":      InvoiceStatuses,
-	"movement_types":        MovementTypes,
-	"movement_statuses":     MovementStatuses,
-	"work_types":            WorkTypes,
-	"work_statuses":         WorkStatuses,
-	"payment_types":         PaymentTypes,
-	"payment_statuses":      PaymentStatuses,
-	"payment_mechanisms":    PaymentMechanisms,
-	"tax_types":             TaxTypes,
-	"movement_tax_types":    MovementTaxTypes,
-	"movement_tax_codes":    MovementTaxCodes,
-	"tax_codes":             TaxCodes,
-	"tax_regions":           TaxRegions,
-	"withholding_tax_types": WithholdingTaxTypes,
-	"tax_exemption_codes":   TaxExemptionCodes,
+// Immutable copies & lookup sets initialized at startup so mutating exported slices cannot affect Check or List.
+var (
+	allListsImmutable = map[string][]Code{}
+
+	setTaxAccountingBases  map[string]bool
+	setTaxonomyReferences  map[string]bool
+	setGroupingCategories  map[string]bool
+	setProductTypes        map[string]bool
+	setTransactionTypes    map[string]bool
+	setSourceBillings      map[string]bool
+	setInvoiceTypes        map[string]bool
+	setInvoiceStatuses     map[string]bool
+	setMovementTypes       map[string]bool
+	setMovementStatuses    map[string]bool
+	setWorkTypes           map[string]bool
+	setWorkStatuses        map[string]bool
+	setPaymentTypes        map[string]bool
+	setPaymentStatuses     map[string]bool
+	setPaymentMechanisms   map[string]bool
+	setTaxTypes            map[string]bool
+	setMovementTaxTypes    map[string]bool
+	setMovementTaxCodes    map[string]bool
+	setWithholdingTaxTypes map[string]bool
+
+	// Exact ISO 3166-1 alpha-2 country list from saftpt1.04_01.xsd line 1123.
+	validCountries = toSet(strings.Split(
+		"AD|AE|AF|AG|AI|AL|AM|AO|AQ|AR|AS|AT|AU|AW|AX|AZ|BA|BB|BD|BE|BF|BG|BH|BI|BJ|BL|BM|BN|BO|BQ|BR|BS|BT|BV|BW|BY|BZ|CA|CC|CD|CF|CG|CH|CI|CK|CL|CM|CN|CO|CR|CU|CV|CW|CX|CY|CZ|DE|DJ|DK|DM|DO|DZ|EC|EE|EG|EH|ER|ES|ET|FI|FJ|FK|FM|FO|FR|GA|GB|GD|GE|GF|GG|GH|GI|GL|GM|GN|GP|GQ|GR|GS|GT|GU|GW|GY|HK|HM|HN|HR|HT|HU|ID|IE|IL|IM|IN|IO|IQ|IR|IS|IT|JE|JM|JO|JP|KE|KG|KH|KI|KM|KN|KP|KR|KW|KY|KZ|LA|LB|LC|LI|LK|LR|LS|LT|LU|LV|LY|MA|MC|MD|ME|MF|MG|MH|MK|ML|MM|MN|MO|MP|MQ|MR|MS|MT|MU|MV|MW|MX|MY|MZ|NA|NC|NE|NF|NG|NI|NL|NO|NP|NR|NU|NZ|OM|PA|PE|PF|PG|PH|PK|PL|PM|PN|PR|PS|PT|PW|PY|QA|RE|RO|RS|RU|RW|SA|SB|SC|SD|SE|SG|SH|SI|SJ|SK|SL|SM|SN|SO|SR|SS|ST|SV|SX|SY|SZ|TC|TD|TF|TG|TH|TJ|TK|TL|TM|TN|TO|TR|TT|TV|TW|TZ|UA|UG|UM|US|UY|UZ|VA|VC|VE|VG|VI|VN|VU|WF|WS|XK|YE|YT|ZA|ZM|ZW",
+		"|"))
+
+	// Exact non-EUR ISO 4217 currency list from saftpt1.04_01.xsd line 1133.
+	validCurrencies = toSet(strings.Split(
+		"AED|AFN|ALL|AMD|ANG|AOA|ARS|AUD|AWG|AZN|BAM|BBD|BDT|BGN|BHD|BIF|BMD|BND|BOB|BOV|BRL|BSD|BTN|BWP|BYN|BYR|BZD|CAD|CDF|CHE|CHF|CHW|CLF|CLP|CNY|COP|COU|CRC|CUC|CUP|CVE|CZK|DJF|DKK|DOP|DZD|EGP|ERN|ETB|FJD|FKP|GBP|GEL|GHS|GIP|GMD|GNF|GTQ|GYD|HKD|HNL|HRK|HTG|HUF|IDR|ILS|INR|IQD|IRR|ISK|JMD|JOD|JPY|KES|KGS|KHR|KMF|KPW|KRW|KWD|KYD|KZT|LAK|LBP|LKR|LRD|LSL|LTL|LVL|LYD|MAD|MDL|MGA|MKD|MMK|MNT|MOP|MRO|MRU|MUR|MVR|MWK|MXN|MXV|MYR|MZN|NAD|NGN|NIO|NOK|NPR|NZD|OMR|PAB|PEN|PGK|PHP|PKR|PLN|PYG|QAR|RON|RSD|RUB|RWF|SAR|SBD|SCR|SDG|SEK|SGD|SHP|SLE|SLL|SOS|SRD|SSP|STD|STN|SVC|SYP|SZL|THB|TJS|TMT|TND|TOP|TRY|TTD|TWD|TZS|UAH|UGX|USD|USN|USS|UYI|UYU|UZS|VED|VEF|VES|VND|VUV|WST|XAF|XAG|XAU|XBA|XBB|XBC|XBD|XCD|XDR|XFU|XOF|XPD|XPF|XPT|XSU|XUA|YER|ZAR|ZMW|ZWL|EEK|SKK|TMM|ZMK|ZWD|ZWR",
+		"|"))
+)
+
+func toSet(items []string) map[string]bool {
+	m := make(map[string]bool, len(items))
+	for _, s := range items {
+		m[s] = true
+	}
+	return m
 }
 
-// List returns a copy of the named SAF-T (PT) code table, or false if unknown.
+func codesToSet(list []Code) map[string]bool {
+	m := make(map[string]bool, len(list))
+	for _, c := range list {
+		m[c.Code] = true
+	}
+	return m
+}
+
+func cloneCodes(list []Code) []Code {
+	out := make([]Code, len(list))
+	copy(out, list)
+	return out
+}
+
+func init() {
+	raw := map[string][]Code{
+		"tax_accounting_bases":  TaxAccountingBases,
+		"taxonomy_references":   TaxonomyReferences,
+		"grouping_categories":   GroupingCategories,
+		"product_types":         ProductTypes,
+		"transaction_types":     TransactionTypes,
+		"source_billings":       SourceBillings,
+		"invoice_types":         InvoiceTypes,
+		"invoice_statuses":      InvoiceStatuses,
+		"movement_types":        MovementTypes,
+		"movement_statuses":     MovementStatuses,
+		"work_types":            WorkTypes,
+		"work_statuses":         WorkStatuses,
+		"payment_types":         PaymentTypes,
+		"payment_statuses":      PaymentStatuses,
+		"payment_mechanisms":    PaymentMechanisms,
+		"tax_types":             TaxTypes,
+		"movement_tax_types":    MovementTaxTypes,
+		"movement_tax_codes":    MovementTaxCodes,
+		"tax_codes":             TaxCodes,
+		"tax_regions":           TaxRegions,
+		"withholding_tax_types": WithholdingTaxTypes,
+		"tax_exemption_codes":   TaxExemptionCodes,
+	}
+	for k, v := range raw {
+		allListsImmutable[k] = cloneCodes(v)
+	}
+	setTaxAccountingBases = codesToSet(TaxAccountingBases)
+	setTaxonomyReferences = codesToSet(TaxonomyReferences)
+	setGroupingCategories = codesToSet(GroupingCategories)
+	setProductTypes = codesToSet(ProductTypes)
+	setTransactionTypes = codesToSet(TransactionTypes)
+	setSourceBillings = codesToSet(SourceBillings)
+	setInvoiceTypes = codesToSet(InvoiceTypes)
+	setInvoiceStatuses = codesToSet(InvoiceStatuses)
+	setMovementTypes = codesToSet(MovementTypes)
+	setMovementStatuses = codesToSet(MovementStatuses)
+	setWorkTypes = codesToSet(WorkTypes)
+	setWorkStatuses = codesToSet(WorkStatuses)
+	setPaymentTypes = codesToSet(PaymentTypes)
+	setPaymentStatuses = codesToSet(PaymentStatuses)
+	setPaymentMechanisms = codesToSet(PaymentMechanisms)
+	setTaxTypes = codesToSet(TaxTypes)
+	setMovementTaxTypes = codesToSet(MovementTaxTypes)
+	setMovementTaxCodes = codesToSet(MovementTaxCodes)
+	setWithholdingTaxTypes = codesToSet(WithholdingTaxTypes)
+}
+
+// List returns an independent copy of the named SAF-T (PT) code table, or false if unknown.
 func List(name string) ([]Code, bool) {
-	src, ok := allLists[name]
+	src, ok := allListsImmutable[name]
 	if !ok {
 		return nil, false
 	}
-	out := make([]Code, len(src))
-	copy(out, src)
-	return out, true
+	return cloneCodes(src), true
 }
 
 // ListNames returns the sorted names accepted by List.
 func ListNames() []string {
-	names := make([]string, 0, len(allLists))
-	for k := range allLists {
+	names := make([]string, 0, len(allListsImmutable))
+	for k := range allListsImmutable {
 		names = append(names, k)
 	}
 	slices.Sort(names)

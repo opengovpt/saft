@@ -212,3 +212,147 @@ func TestOpenAPIGeneration(t *testing.T) {
 		t.Fatalf("OpenAPI 3.0.3 failed: %v", err)
 	}
 }
+
+func TestAdversarialHardening(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))
+	_, xmlStr := sampleBillingSAFT(t, priv)
+
+	_, h := newService(testToken, slog.New(slog.DiscardHandler))
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// 1. Lowercase "bearer" authorization scheme must be accepted (RFC 6750 / RFC 9110).
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/lists", nil)
+	req.Header.Set("Authorization", "bearer "+testToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("lowercase bearer got %d, want 200", resp.StatusCode)
+	}
+
+	// 2. Decode error must NEVER echo XML content or NIFs.
+	badXML := strings.Replace(xmlStr, "<FiscalYear>2026</FiscalYear>", "<FiscalYear>NIF-501442600-SECRET</FiscalYear>", 1)
+	resp, raw := doJSON(t, http.MethodPost, srv.URL+"/v1/saft/validate", testToken, map[string]string{"xml": badXML})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad XML = %d, want 400: %s", resp.StatusCode, raw)
+	}
+	if strings.Contains(string(raw), "501442600") || strings.Contains(string(raw), "SECRET") {
+		t.Fatalf("decode error leaked input value: %s", raw)
+	}
+
+	// 3. Keyref error must NEVER echo CustomerID value.
+	badKeyref := strings.Replace(xmlStr, "<CustomerID>C1</CustomerID>", "<CustomerID>NIF-501442600-JOAO</CustomerID>", 2)
+	badKeyref = strings.Replace(badKeyref, "<CustomerID>NIF-501442600-JOAO</CustomerID>", "<CustomerID>C1</CustomerID>", 1)
+	resp, raw = doJSON(t, http.MethodPost, srv.URL+"/v1/saft/validate", testToken, map[string]string{"xml": badKeyref})
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(raw), "NIF-501442600-JOAO") {
+		t.Fatalf("keyref leaked CustomerID: status=%d body=%s", resp.StatusCode, raw)
+	}
+
+	// 4. Sparse saft_parse must emit non-null arrays matching outputSchema.
+	sparse := `<?xml version="1.0"?><AuditFile xmlns="urn:OECD:StandardAuditFile-Tax:PT_1.04_01"><Header/><MasterFiles><GeneralLedgerAccounts/></MasterFiles><GeneralLedgerEntries><Journal><Transaction><Lines/></Transaction></Journal></GeneralLedgerEntries><SourceDocuments><SalesInvoices><Invoice/></SalesInvoices><Payments><Payment><Line/></Payment></Payments></SourceDocuments></AuditFile>`
+	resp, raw = doJSON(t, http.MethodPost, srv.URL+"/v1/saft/parse", testToken, map[string]string{"xml": sparse})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("parse sparse = %d: %s", resp.StatusCode, raw)
+	}
+	if strings.Contains(string(raw), `:null`) {
+		t.Fatalf("sparse parse emitted null array: %s", raw)
+	}
+
+	// 5. verify-hashes with initialHashes (monthly slice) and forged Hash='0' rejection.
+	h1, err := saft.SignHash("2026-03-01", "2026-03-01T10:00:00", "FT A2026/1", "100.00", "", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := saft.SignHash("2026-04-01", "2026-04-01T10:00:00", "FT A2026/2", "123.00", h1, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	af2, _ := sampleBillingSAFT(t, priv)
+	af2.SourceDocuments.SalesInvoices.Invoices[0].InvoiceNo = "FT A2026/2"
+	af2.SourceDocuments.SalesInvoices.Invoices[0].InvoiceDate = "2026-04-01"
+	af2.SourceDocuments.SalesInvoices.Invoices[0].SystemEntryDate = "2026-04-01T10:00:00"
+	af2.SourceDocuments.SalesInvoices.Invoices[0].Hash = h2
+	var buf bytes.Buffer
+	if err := saft.Write(&buf, &af2); err != nil {
+		t.Fatal(err)
+	}
+	resp, raw = doJSON(t, http.MethodPost, srv.URL+"/v1/saft/verify-hashes", testToken, map[string]any{
+		"xml":           buf.String(),
+		"publicKeyPEM":  pubPEM,
+		"initialHashes": map[string]string{"FT A2026": h1},
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"valid":true`) {
+		t.Fatalf("anchored verify-hashes = %d: %s", resp.StatusCode, raw)
+	}
+
+	// Forged Hash='0' in certified software must fail verify-hashes.
+	forged := strings.Replace(xmlStr, "<Hash>"+af2.SourceDocuments.SalesInvoices.Invoices[0].Hash+"</Hash>", "<Hash>0</Hash>", 1)
+	if !strings.Contains(forged, "<Hash>0</Hash>") {
+		// Replace sampleBillingSAFT's original hash.
+		i := strings.Index(xmlStr, "<Hash>")
+		j := strings.Index(xmlStr, "</Hash>")
+		forged = xmlStr[:i] + "<Hash>0" + xmlStr[j:]
+	}
+	resp, raw = doJSON(t, http.MethodPost, srv.URL+"/v1/saft/verify-hashes", testToken, map[string]any{
+		"xml":          forged,
+		"publicKeyPEM": pubPEM,
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"valid":false`) {
+		t.Fatalf("forged Hash='0' should return valid=false: %d %s", resp.StatusCode, raw)
+	}
+}
+
+func TestRunCheckExitCodesAndCancel(t *testing.T) {
+	// Missing file -> exit code 2 (operational error).
+	err := runCheck(context.Background(), []string{"/nonexistent/file.xml"})
+	var ee *exitError
+	if err == nil || !strings.Contains(err.Error(), "no such file") {
+		t.Fatalf("expected file error, got %v", err)
+	}
+	if !isExitCode(err, 2) {
+		t.Fatalf("expected exit code 2 for missing file, got %T %v", err, err)
+	}
+	_ = ee
+
+	// Pre-canceled context -> exit code 2 immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := runCheck(ctx, []string{"-"}); !isExitCode(err, 2) {
+		t.Fatalf("expected exit code 2 on canceled ctx, got %v", err)
+	}
+}
+
+func isExitCode(err error, want int) bool {
+	if err == nil {
+		return want == 0
+	}
+	var ee *exitError
+	if ok := func() bool {
+		for e := err; e != nil; {
+			if x, ok := e.(*exitError); ok {
+				ee = x
+				return true
+			}
+			u, ok := e.(interface{ Unwrap() error })
+			if !ok {
+				return false
+			}
+			e = u.Unwrap()
+		}
+		return false
+	}(); ok {
+		return ee.code == want
+	}
+	return false
+}

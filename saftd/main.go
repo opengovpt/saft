@@ -14,6 +14,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,6 +27,15 @@ import (
 
 	"github.com/opengovpt/saft"
 )
+
+// exitError carries an explicit process exit code (1 = SAF-T validation failed, 2 = usage/operational error).
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string { return e.err.Error() }
+func (e *exitError) Unwrap() error { return e.err }
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -46,13 +56,18 @@ func main() {
 	case "mcp":
 		err = stdio(ctx, args)
 	case "check":
-		err = runCheck(args)
+		err = runCheck(ctx, args)
 	default:
-		err = fmt.Errorf("unknown command %q: saftd serve | openapi | mcp | check", cmd)
+		err = &exitError{code: 2, err: fmt.Errorf("unknown command %q: saftd serve | openapi | mcp | check", cmd)}
 	}
 	if err != nil {
+		code := 2
+		var ee *exitError
+		if errors.As(err, &ee) {
+			code = ee.code
+		}
 		log.Error(err.Error())
-		os.Exit(1)
+		os.Exit(code)
 	}
 }
 
@@ -60,18 +75,27 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:8080", "address to listen on")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		return &exitError{code: 2, err: errors.New("serve takes no positional arguments")}
+	}
 
 	token := os.Getenv("SAFTD_TOKEN")
 	_ = os.Unsetenv("SAFTD_TOKEN")
 	if len(token) < 24 {
-		return errors.New("set SAFTD_TOKEN to at least 24 characters (openssl rand -hex 24)")
+		return &exitError{code: 2, err: errors.New("set SAFTD_TOKEN to at least 24 characters (openssl rand -hex 24)")}
 	}
 	_, h := newService(token, log)
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -93,6 +117,9 @@ func openapi(args []string) error {
 	v30 := fs.Bool("3.0", false, "write OpenAPI 3.0.3 instead of 3.1")
 	server := fs.String("server", "", "saftd's public URL for the OpenAPI servers block")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		return &exitError{code: 2, err: errors.New("openapi takes no positional arguments")}
+	}
 
 	s, _ := newService("token", slog.New(slog.DiscardHandler))
 	if *server != "" {
@@ -117,22 +144,38 @@ func openapi(args []string) error {
 	return err
 }
 
-func runCheck(args []string) error {
+func runCheck(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
 	pubPath := fs.String("pub", "", "optional PEM/DER RSA public key to verify Portaria 363/2010 hash chains")
+	anchorsPath := fs.String("initial-hashes", "", "optional JSON file mapping '<Type> <Series>' to prior-document anchor Hash")
+	allowUncertFlag := fs.Bool("allow-uncertified", false, "allow Hash='0' documents to be skipped even when SoftwareCertificateNumber > 0")
+	maxBytes := fs.Int64("max-bytes", saft.DefaultMaxReadBytes, "maximum XML input size in bytes")
 	_ = fs.Parse(args)
 	if fs.NArg() != 1 {
-		return errors.New("usage: saftd check [--pub key.pem] <file.xml>")
+		return &exitError{code: 2, err: errors.New("usage: saftd check [--pub key.pem] [--initial-hashes anchors.json] [--max-bytes N] <file.xml | ->")}
 	}
-	f, err := os.Open(fs.Arg(0))
-	if err != nil {
-		return err
+	if *maxBytes <= 0 {
+		return &exitError{code: 2, err: errors.New("--max-bytes must be positive")}
 	}
-	defer f.Close()
 
-	af, err := saft.Read(f)
+	var r io.Reader
+	if fs.Arg(0) == "-" {
+		r = os.Stdin
+	} else {
+		f, err := os.Open(fs.Arg(0))
+		if err != nil {
+			return &exitError{code: 2, err: err}
+		}
+		defer f.Close()
+		r = f
+	}
+
+	af, err := readSAFT(ctx, r, *maxBytes)
 	if err != nil {
-		return err
+		return &exitError{code: 2, err: err}
+	}
+	if err := ctx.Err(); err != nil {
+		return &exitError{code: 2, err: err}
 	}
 	report := struct {
 		Valid    bool                  `json:"valid"`
@@ -151,17 +194,34 @@ func runCheck(args []string) error {
 			report.Problems = []saft.Problem{{Message: err.Error()}}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return &exitError{code: 2, err: err}
+	}
 	hashesOK := true
 	if *pubPath != "" {
 		raw, err := os.ReadFile(*pubPath)
 		if err != nil {
-			return err
+			return &exitError{code: 2, err: err}
 		}
 		pub, err := saft.ParseRSAPublicKey(raw)
 		if err != nil {
-			return err
+			return &exitError{code: 2, err: err}
 		}
-		hr := saft.VerifyHashes(af, pub)
+		var initialHashes map[string]string
+		if *anchorsPath != "" {
+			rawAnchors, err := os.ReadFile(*anchorsPath)
+			if err != nil {
+				return &exitError{code: 2, err: err}
+			}
+			if err := json.Unmarshal(rawAnchors, &initialHashes); err != nil {
+				return &exitError{code: 2, err: fmt.Errorf("parse --initial-hashes JSON: %w", err)}
+			}
+		}
+		opts := saft.VerifyHashesOptions{
+			InitialHashes:    initialHashes,
+			AllowUncertified: *allowUncertFlag || af.Header.SoftwareCertificateNumber == 0,
+		}
+		hr := saft.VerifyHashesWithOptions(af, pub, opts)
 		report.Hashes = &hr
 		hashesOK = hr.Valid
 	}
@@ -169,10 +229,10 @@ func runCheck(args []string) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(report); err != nil {
-		return err
+		return &exitError{code: 2, err: err}
 	}
 	if !report.Valid {
-		return errors.New("SAF-T validation failed")
+		return &exitError{code: 1, err: errors.New("SAF-T validation failed")}
 	}
 	return nil
 }

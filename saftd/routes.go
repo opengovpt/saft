@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -11,6 +12,109 @@ import (
 
 	"github.com/opengovpt/saft"
 )
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+func readSAFT(ctx context.Context, r io.Reader, limit int64) (*saft.AuditFile, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return saft.ReadLimit(ctxReader{ctx: ctx, r: r}, limit)
+}
+
+// normalizeAuditFile replaces nil required slices with empty non-nil slices so JSON
+// responses and MCP structuredContent never emit null where the OpenAPI/JSON Schema
+// declares a non-nullable array.
+func normalizeAuditFile(af *saft.AuditFile) {
+	if af == nil {
+		return
+	}
+	if af.MasterFiles.GeneralLedgerAccounts != nil && af.MasterFiles.GeneralLedgerAccounts.Accounts == nil {
+		af.MasterFiles.GeneralLedgerAccounts.Accounts = []saft.Account{}
+	}
+	if af.MasterFiles.TaxTable != nil && af.MasterFiles.TaxTable.Entries == nil {
+		af.MasterFiles.TaxTable.Entries = []saft.TaxTableEntry{}
+	}
+	if af.GeneralLedgerEntries != nil {
+		for i := range af.GeneralLedgerEntries.Journals {
+			j := &af.GeneralLedgerEntries.Journals[i]
+			for k := range j.Transactions {
+				lines := &j.Transactions[k].Lines
+				if lines.DebitLines == nil {
+					lines.DebitLines = []saft.DebitLine{}
+				}
+				if lines.CreditLines == nil {
+					lines.CreditLines = []saft.CreditLine{}
+				}
+			}
+		}
+	}
+	if af.SourceDocuments == nil {
+		return
+	}
+	if si := af.SourceDocuments.SalesInvoices; si != nil {
+		for i := range si.Invoices {
+			inv := &si.Invoices[i]
+			if inv.Lines == nil {
+				inv.Lines = []saft.InvoiceLine{}
+			}
+			for j := range inv.Lines {
+				if psn := inv.Lines[j].ProductSerialNumber; psn != nil && psn.SerialNumbers == nil {
+					psn.SerialNumbers = []string{}
+				}
+			}
+		}
+	}
+	if mg := af.SourceDocuments.MovementOfGoods; mg != nil {
+		for i := range mg.StockMovements {
+			sm := &mg.StockMovements[i]
+			if sm.Lines == nil {
+				sm.Lines = []saft.MovementLine{}
+			}
+			for j := range sm.Lines {
+				if psn := sm.Lines[j].ProductSerialNumber; psn != nil && psn.SerialNumbers == nil {
+					psn.SerialNumbers = []string{}
+				}
+			}
+		}
+	}
+	if wd := af.SourceDocuments.WorkingDocuments; wd != nil {
+		for i := range wd.WorkDocuments {
+			doc := &wd.WorkDocuments[i]
+			if doc.Lines == nil {
+				doc.Lines = []saft.WorkLine{}
+			}
+			for j := range doc.Lines {
+				if psn := doc.Lines[j].ProductSerialNumber; psn != nil && psn.SerialNumbers == nil {
+					psn.SerialNumbers = []string{}
+				}
+			}
+		}
+	}
+	if pm := af.SourceDocuments.Payments; pm != nil {
+		for i := range pm.Payments {
+			pay := &pm.Payments[i]
+			if pay.Lines == nil {
+				pay.Lines = []saft.PaymentLine{}
+			}
+			for j := range pay.Lines {
+				if pay.Lines[j].SourceDocumentIDs == nil {
+					pay.Lines[j].SourceDocumentIDs = []saft.SourceDocumentID{}
+				}
+			}
+		}
+	}
+}
 
 func (s *service) registerRoutes() {
 	listTags := []string{"Lists"}
@@ -63,7 +167,7 @@ func (s *service) registerRoutes() {
 
 	type xmlIn struct {
 		Body struct {
-			XML string `json:"xml" doc:"SAF-T (PT) 1.04_01 XML document text (UTF-8 or Windows-1252)."`
+			XML string `json:"xml" doc:"SAF-T (PT) 1.04_01 XML document text (UTF-8, Windows-1252, ISO-8859-1 or ISO-8859-15)."`
 		}
 	}
 
@@ -80,10 +184,13 @@ func (s *service) registerRoutes() {
 		Path:        "/v1/saft/validate",
 		Tags:        saftTags,
 		Summary:     "Validate a SAF-T (PT) 1.04_01 XML file",
-		Description: "Parses a SAF-T (PT) 1.04_01 XML document and checks all XSD rules, XSD 1.1 assertions, unique/keyref constraints and header-total reconciliation.",
+		Description: "Parses a SAF-T (PT) 1.04_01 XML document and checks XML structure, XSD rules, XSD 1.1 assertions, unique/keyref constraints and header-total reconciliation.",
 	}, func(ctx context.Context, in *xmlIn) (*validateOut, error) {
-		af, err := saft.Read(strings.NewReader(in.Body.XML))
+		af, err := readSAFT(ctx, strings.NewReader(in.Body.XML), maxBody)
 		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		out := &validateOut{}
@@ -93,8 +200,11 @@ func (s *service) registerRoutes() {
 			if errors.As(err, &ps) {
 				out.Body.Problems = ps
 			} else {
-				out.Body.Problems = []saft.Problem{{Message: err.Error()}}
+				out.Body.Problems = []saft.Problem{{Message: "SAF-T validation failed"}}
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		sum := saft.Summarize(af)
 		out.Body.ReconciliationIssues = sum.ReconciliationIssues
@@ -113,8 +223,11 @@ func (s *service) registerRoutes() {
 		Summary:     "Summarize a SAF-T (PT) 1.04_01 XML file",
 		Description: "Computes exact rational-arithmetic document counts, Net/Tax/Gross totals, VAT breakdown by region/code/rate, and reconciliation issues.",
 	}, func(ctx context.Context, in *xmlIn) (*summarizeOut, error) {
-		af, err := saft.Read(strings.NewReader(in.Body.XML))
+		af, err := readSAFT(ctx, strings.NewReader(in.Body.XML), maxBody)
 		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		return &summarizeOut{Body: saft.Summarize(af)}, nil
@@ -131,10 +244,11 @@ func (s *service) registerRoutes() {
 		Summary:     "Parse a SAF-T (PT) 1.04_01 XML file to JSON",
 		Description: "Decodes a SAF-T (PT) 1.04_01 XML document into its typed JSON AuditFile representation.",
 	}, func(ctx context.Context, in *xmlIn) (*parseOut, error) {
-		af, err := saft.Read(strings.NewReader(in.Body.XML))
+		af, err := readSAFT(ctx, strings.NewReader(in.Body.XML), maxBody)
 		if err != nil {
 			return nil, err
 		}
+		normalizeAuditFile(af)
 		return &parseOut{Body: *af}, nil
 	})
 
@@ -154,6 +268,9 @@ func (s *service) registerRoutes() {
 		Summary:     "Build a validated SAF-T (PT) 1.04_01 XML file from JSON",
 		Description: "Validates a structured AuditFile against SAF-T (PT) 1.04_01 rules and renders schema-compliant XML.",
 	}, func(ctx context.Context, in *buildIn) (*buildOut, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var buf bytes.Buffer
 		if err := saft.Write(&buf, &in.Body); err != nil {
 			return nil, err
@@ -192,8 +309,10 @@ func (s *service) registerRoutes() {
 
 	type verifyHashesIn struct {
 		Body struct {
-			XML          string `json:"xml" doc:"SAF-T (PT) 1.04_01 XML document."`
-			PublicKeyPEM string `json:"publicKeyPEM" doc:"Billing software vendor's PEM-encoded RSA public key or X.509 certificate."`
+			XML              string            `json:"xml" doc:"SAF-T (PT) 1.04_01 XML document."`
+			PublicKeyPEM     string            `json:"publicKeyPEM" doc:"Billing software vendor's PEM-encoded RSA public key or X.509 certificate."`
+			InitialHashes    map[string]string `json:"initialHashes,omitempty" doc:"Optional prior-document anchor hashes keyed by '<Type> <Series>' (e.g. 'FT A2026') for monthly or multiannual SAF-T slices."`
+			AllowUncertified *bool             `json:"allowUncertified,omitempty" doc:"Allow Hash='0' documents to be skipped. Defaults to true only when Header.SoftwareCertificateNumber is 0."`
 		}
 	}
 	type verifyHashesOut struct {
@@ -207,14 +326,25 @@ func (s *service) registerRoutes() {
 		Summary:     "Verify Portaria 363/2010 RSA-SHA1 document hash chains",
 		Description: "Verifies the RSA-SHA1 signature chain across SalesInvoices, MovementOfGoods and WorkingDocuments in a SAF-T XML file.",
 	}, func(ctx context.Context, in *verifyHashesIn) (*verifyHashesOut, error) {
-		af, err := saft.Read(strings.NewReader(in.Body.XML))
+		af, err := readSAFT(ctx, strings.NewReader(in.Body.XML), maxBody)
 		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		pub, err := saft.ParseRSAPublicKey([]byte(in.Body.PublicKeyPEM))
 		if err != nil {
-			return nil, huma.Error422UnprocessableEntity(err.Error())
+			return nil, huma.Error422UnprocessableEntity("invalid RSA public key PEM")
 		}
-		return &verifyHashesOut{Body: saft.VerifyHashes(af, pub)}, nil
+		allowUncert := af.Header.SoftwareCertificateNumber == 0
+		if in.Body.AllowUncertified != nil {
+			allowUncert = *in.Body.AllowUncertified
+		}
+		opts := saft.VerifyHashesOptions{
+			InitialHashes:    in.Body.InitialHashes,
+			AllowUncertified: allowUncert,
+		}
+		return &verifyHashesOut{Body: saft.VerifyHashesWithOptions(af, pub, opts)}, nil
 	})
 }

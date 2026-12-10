@@ -136,6 +136,10 @@ func ParseRSAPublicKey(data []byte) (*rsa.PublicKey, error) {
 	return nil, errors.New("saft: unable to parse RSA public key")
 }
 
+// MaxAdditionalKeys bounds the number of originating-software RSA public keys accepted
+// for integrated (SourceBilling="I") verification to prevent CPU amplification DoS.
+const MaxAdditionalKeys = 32
+
 // VerifyHashesOptions configures chain verification across partial/monthly, multiannual, or integrated SAF-T files.
 type VerifyHashesOptions struct {
 	// InitialHashes supplies the starting previous Hash for a series (keyed by "<Type> <Series>",
@@ -146,8 +150,9 @@ type VerifyHashesOptions struct {
 	// signed document in a series. Off by default (strict): unsigned Header.SoftwareCertificateNumber==0
 	// and SourceBilling=="M" never silently bypass verification. Empty Hash=="" is always rejected.
 	AllowUncertified bool
-	// AdditionalKeys supplies optional originating-software RSA public keys for integrated documents
-	// (SourceBilling == "I") that preserve the original vendor's signature per Despacho n.º 8632/2014 §2.3.4.
+	// AdditionalKeys supplies optional originating-software 1024-bit RSA public keys (up to MaxAdditionalKeys)
+	// for integrated documents (SourceBilling == "I") that preserve the original vendor's signature
+	// per Despacho n.º 8632/2014 §2.3.4.
 	AdditionalKeys []*rsa.PublicKey
 }
 
@@ -193,6 +198,30 @@ func VerifyHashesContext(ctx context.Context, af *AuditFile, pub *rsa.PublicKey,
 	if pub == nil {
 		res.Problems = append(res.Problems, Problem{Field: "PublicKey", Message: "RSA public key is required"})
 		return res
+	}
+	if len(opts.AdditionalKeys) > MaxAdditionalKeys {
+		res.Problems = append(res.Problems, Problem{Field: "AdditionalKeys", Message: fmt.Sprintf("too many additional RSA public keys (maximum %d)", MaxAdditionalKeys)})
+		return res
+	}
+	// Validate and deduplicate AdditionalKeys (must be 1024-bit per Portaria 363/2010) to prevent CPU amplification.
+	var addKeys []*rsa.PublicKey
+	if len(opts.AdditionalKeys) > 0 {
+		seen := map[string]bool{}
+		if pub.N != nil {
+			seen[fmt.Sprintf("%x:%d", pub.N, pub.E)] = true
+		}
+		for i, ak := range opts.AdditionalKeys {
+			if ak == nil || ak.N == nil || ak.N.BitLen() != 1024 {
+				res.Problems = append(res.Problems, Problem{Field: fmt.Sprintf("AdditionalKeys[%d]", i), Message: "additional RSA public key must be a 1024-bit RSA key"})
+				return res
+			}
+			k := fmt.Sprintf("%x:%d", ak.N, ak.E)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			addKeys = append(addKeys, ak)
+		}
 	}
 	if af.SourceDocuments == nil {
 		res.Problems = append(res.Problems, Problem{Field: "SourceDocuments", Message: "no SourceDocuments present; no document hashes verified"})
@@ -253,12 +282,29 @@ func VerifyHashesContext(ctx context.Context, af *AuditFile, pub *rsa.PublicKey,
 					continue
 				}
 				res.Checked++
-				err := VerifyDocumentHash(d.docDate, d.sysEntry, d.docNo, d.grossTotal, prev, d.hash, pub)
-				if err != nil && d.sourceBilling == "I" {
-					for _, ak := range opts.AdditionalKeys {
-						if ak != nil && VerifyDocumentHash(d.docDate, d.sysEntry, d.docNo, d.grossTotal, prev, d.hash, ak) == nil {
-							err = nil
-							break
+				var err error
+				// Fast-fail non-172-char hashes before any RSA work (Portaria 363/2010 1024-bit RSA = 128 bytes = 172 base64 chars).
+				if len(d.hash) != 172 {
+					err = errors.New("invalid hash length")
+				} else {
+					sig, decErr := base64.StdEncoding.DecodeString(d.hash)
+					if decErr != nil || len(sig) != 128 {
+						err = errors.New("invalid base64 hash")
+					} else {
+						sum := sha1.Sum([]byte(HashPayload(d.docDate, d.sysEntry, d.docNo, d.grossTotal, prev)))
+						err = rsa.VerifyPKCS1v15(pub, crypto.SHA1, sum[:], sig)
+						if err != nil && d.sourceBilling == "I" {
+							for _, ak := range addKeys {
+								if ctx.Err() != nil {
+									canceled = true
+									ps.add("AuditFile", "hash verification canceled")
+									return
+								}
+								if rsa.VerifyPKCS1v15(ak, crypto.SHA1, sum[:], sig) == nil {
+									err = nil
+									break
+								}
+							}
 						}
 					}
 				}

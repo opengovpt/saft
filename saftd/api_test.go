@@ -443,7 +443,7 @@ func TestRound2DaemonHardening(t *testing.T) {
 		t.Fatalf("oversized InvoiceNo response too big or bad status: status=%d len=%d", resp.StatusCode, len(raw))
 	}
 
-	// 6. Concurrency semaphore bounds in-flight SAF-T work.
+	// 6. Concurrency semaphore bounds in-flight SAF-T work BEFORE reading HTTP request bodies.
 	for k := 0; k < maxConcurrentOps; k++ {
 		svc.sem <- struct{}{}
 	}
@@ -456,6 +456,47 @@ func TestRound2DaemonHardening(t *testing.T) {
 	defer cancel()
 	if _, err := svc.acquireSlot(shortCtx); err == nil {
 		t.Fatal("acquireSlot unexpectedly succeeded while all concurrency slots were occupied")
+	}
+	// Verify HTTP middleware returns 503 BEFORE reading body when saturated.
+	satReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/saft/validate", strings.NewReader(`{"xml":"<AuditFile/>"}`))
+	satReq.Header.Set("Content-Type", "application/json")
+	satReq.Header.Set("Authorization", "Bearer "+testToken)
+	satResp, err := http.DefaultClient.Do(satReq)
+	if err != nil {
+		t.Fatalf("saturated POST failed: %v", err)
+	}
+	satResp.Body.Close()
+	if satResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("saturated POST status = %d, want 503", satResp.StatusCode)
+	}
+
+	// Release slots before testing additionalPublicKeysPEM cap & unsupported charset message.
+	for k := 0; k < maxConcurrentOps; k++ {
+		<-svc.sem
+	}
+	defer func() {
+		for k := 0; k < maxConcurrentOps; k++ {
+			svc.sem <- struct{}{}
+		}
+	}()
+
+	// 7. >32 additionalPublicKeysPEM rejected with 422 before any RSA verification.
+	manyKeys := make([]string, saft.MaxAdditionalKeys+1)
+	for k := range manyKeys {
+		manyKeys[k] = pub2PEM
+	}
+	resp, raw = doJSON(t, http.MethodPost, srv.URL+"/v1/saft/verify-hashes", testToken, map[string]any{
+		"xml": xmlStr, "publicKeyPEM": pub1PEM, "additionalPublicKeysPEM": manyKeys,
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("too many additionalPublicKeysPEM = %d, want 422: %s", resp.StatusCode, raw)
+	}
+
+	// 8. Unsupported charset over HTTP reports clear encoding message.
+	badCharset := strings.Replace(xmlStr, `encoding="UTF-8"`, `encoding="Shift_JIS"`, 1)
+	resp, raw = doJSON(t, http.MethodPost, srv.URL+"/v1/saft/validate", testToken, map[string]any{"xml": badCharset})
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "unsupported XML character encoding") {
+		t.Fatalf("unsupported charset HTTP = %d: %s", resp.StatusCode, raw)
 	}
 }
 

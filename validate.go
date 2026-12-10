@@ -93,7 +93,7 @@ func ValidCurrency(s string) bool {
 
 // ValidDate reports whether s is a valid xsd:date (YYYY-MM-DD, with optional timezone suffix and XML whitespace collapse).
 func ValidDate(s string) bool {
-	s = strings.TrimSpace(s)
+	s = trimXMLString(s)
 	if !reDateISO.MatchString(s) {
 		return false
 	}
@@ -112,7 +112,7 @@ func ValidDate(s string) bool {
 // (YYYY-MM-DDTHH:MM:SS[.frac][Z|±HH:MM], or 24:00:00, with optional XML whitespace collapse).
 // Rejects single-digit hours and comma fractions.
 func ValidDateTime(s string) bool {
-	s = strings.TrimSpace(s)
+	s = trimXMLString(s)
 	m := reDTISO.FindStringSubmatch(s)
 	if m == nil {
 		return false
@@ -227,19 +227,22 @@ func (h Header) check(ps *Problems) {
 	if h.FiscalYear < 2000 || h.FiscalYear > 9999 {
 		ps.add("Header.FiscalYear", "must be between 2000 and 9999")
 	}
-	if !ValidDate(h.StartDate) || h.StartDate[:10] < "2000-01-01" {
+	startDate := trimXMLString(h.StartDate)
+	endDate := trimXMLString(h.EndDate)
+	dateCreated := trimXMLString(h.DateCreated)
+	if !ValidDate(startDate) || startDate[:10] < "2000-01-01" {
 		ps.add("Header.StartDate", "must be a valid YYYY-MM-DD date (>= 2000-01-01)")
 	}
-	if !ValidDate(h.EndDate) || h.EndDate[:10] < "2000-01-01" {
+	if !ValidDate(endDate) || endDate[:10] < "2000-01-01" {
 		ps.add("Header.EndDate", "must be a valid YYYY-MM-DD date (>= 2000-01-01)")
 	}
-	if ValidDate(h.StartDate) && ValidDate(h.EndDate) && h.StartDate[:10] > h.EndDate[:10] {
+	if ValidDate(startDate) && ValidDate(endDate) && startDate[:10] > endDate[:10] {
 		ps.add("Header.EndDate", "must be on or after StartDate")
 	}
 	if h.CurrencyCode != CurrencyEUR {
 		ps.add("Header.CurrencyCode", "must be EUR")
 	}
-	if !ValidDate(h.DateCreated) || h.DateCreated[:10] < "2000-01-01" {
+	if !ValidDate(dateCreated) || dateCreated[:10] < "2000-01-01" {
 		ps.add("Header.DateCreated", "must be a valid YYYY-MM-DD date (>= 2000-01-01)")
 	}
 	if !validText(h.TaxEntity, 1, 20) {

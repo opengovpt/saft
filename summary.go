@@ -182,10 +182,10 @@ func Summarize(af *AuditFile) Summary {
 			}
 			compDebit.Add(compDebit, invDebit)
 			compCredit.Add(compCredit, invCredit)
-			hasSettlement := hasNonZeroSettlement(inv.DocumentTotals.Settlements)
+			settlementSum := sumSettlements(inv.DocumentTotals.Settlements)
 			checkDocumentTotalsWithLines(&issues, safeDocField("SourceDocuments.SalesInvoices", inv.InvoiceNo, i),
 				inv.DocumentTotals.NetTotal, inv.DocumentTotals.TaxPayable, inv.DocumentTotals.GrossTotal,
-				invDebit, invCredit, lineTaxDebit, lineTaxCredit, len(inv.Lines), !hasSettlement, !hasSettlement)
+				invDebit, invCredit, lineTaxDebit, lineTaxCredit, len(inv.Lines), settlementSum, true, true)
 
 			// Credit-note / debit-dominant invoices reduce net economic revenue/VAT.
 			if invDebit.Cmp(invCredit) > 0 {
@@ -218,10 +218,30 @@ func Summarize(af *AuditFile) Summary {
 			if sm.DocumentStatus.MovementStatus == "A" {
 				continue
 			}
+			smDebit, smCredit := new(big.Rat), new(big.Rat)
+			lineTaxDebit, lineTaxCredit := new(big.Rat), new(big.Rat)
+			hasAmounts, allHaveTax := false, true
 			for _, l := range sm.Lines {
 				addRat(qty, l.Quantity)
+				if l.DebitAmount != "" || l.CreditAmount != "" {
+					hasAmounts = true
+					addRat(smDebit, l.DebitAmount)
+					addRat(smCredit, l.CreditAmount)
+				}
+				if l.Tax != nil {
+					addLineTax(lineTaxDebit, lineTaxCredit, Tax{
+						TaxType:          l.Tax.TaxType,
+						TaxCountryRegion: l.Tax.TaxCountryRegion,
+						TaxCode:          l.Tax.TaxCode,
+						TaxPercentage:    l.Tax.TaxPercentage,
+					}, l.DebitAmount, l.CreditAmount, "", l.Quantity)
+				} else {
+					allHaveTax = false
+				}
 			}
-			checkDocumentTotals(&issues, safeDocField("SourceDocuments.MovementOfGoods", sm.DocumentNumber, i), sm.DocumentTotals.NetTotal, sm.DocumentTotals.TaxPayable, sm.DocumentTotals.GrossTotal)
+			checkDocumentTotalsWithLines(&issues, safeDocField("SourceDocuments.MovementOfGoods", sm.DocumentNumber, i),
+				sm.DocumentTotals.NetTotal, sm.DocumentTotals.TaxPayable, sm.DocumentTotals.GrossTotal,
+				smDebit, smCredit, lineTaxDebit, lineTaxCredit, len(sm.Lines), nil, hasAmounts, hasAmounts && allHaveTax)
 		}
 		if mg.NumberOfMovementLines != totalLines {
 			issues.add("SourceDocuments.MovementOfGoods.NumberOfMovementLines",
@@ -265,7 +285,7 @@ func Summarize(af *AuditFile) Summary {
 			compCredit.Add(compCredit, docCredit)
 			checkDocumentTotalsWithLines(&issues, safeDocField("SourceDocuments.WorkingDocuments", doc.DocumentNumber, i),
 				doc.DocumentTotals.NetTotal, doc.DocumentTotals.TaxPayable, doc.DocumentTotals.GrossTotal,
-				docDebit, docCredit, lineTaxDebit, lineTaxCredit, len(doc.Lines), true, allHaveTax)
+				docDebit, docCredit, lineTaxDebit, lineTaxCredit, len(doc.Lines), nil, true, allHaveTax)
 			if docDebit.Cmp(docCredit) > 0 {
 				subRat(totNet, doc.DocumentTotals.NetTotal)
 				subRat(totTax, doc.DocumentTotals.TaxPayable)
@@ -318,10 +338,15 @@ func Summarize(af *AuditFile) Summary {
 			}
 			compDebit.Add(compDebit, payDebit)
 			compCredit.Add(compCredit, payCredit)
-			hasSettlement := pay.DocumentTotals.Settlement != nil && parseRat(pay.DocumentTotals.Settlement.SettlementAmount) != nil && parseRat(pay.DocumentTotals.Settlement.SettlementAmount).Sign() > 0
+			var paySettlement *big.Rat
+			if pay.DocumentTotals.Settlement != nil {
+				if sr := parseRat(pay.DocumentTotals.Settlement.SettlementAmount); sr != nil && sr.Sign() > 0 {
+					paySettlement = sr
+				}
+			}
 			checkDocumentTotalsWithLines(&issues, safeDocField("SourceDocuments.Payments", pay.PaymentRefNo, i),
 				pay.DocumentTotals.NetTotal, pay.DocumentTotals.TaxPayable, pay.DocumentTotals.GrossTotal,
-				payDebit, payCredit, lineTaxDebit, lineTaxCredit, len(pay.Lines), !hasSettlement, !hasSettlement && allHaveTax)
+				payDebit, payCredit, lineTaxDebit, lineTaxCredit, len(pay.Lines), paySettlement, true, allHaveTax)
 			if payDebit.Cmp(payCredit) > 0 {
 				subRat(totNet, pay.DocumentTotals.NetTotal)
 				subRat(totTax, pay.DocumentTotals.TaxPayable)
@@ -411,13 +436,17 @@ func checkDocumentTotals(issues *Problems, prefix, netStr, taxStr, grossStr stri
 	}
 }
 
-func hasNonZeroSettlement(list []Settlement) bool {
+func sumSettlements(list []Settlement) *big.Rat {
+	total := new(big.Rat)
 	for _, st := range list {
 		if r := parseRat(st.SettlementAmount); r != nil && r.Sign() > 0 {
-			return true
+			total.Add(total, r)
 		}
 	}
-	return false
+	if total.Sign() == 0 {
+		return nil
+	}
+	return total
 }
 
 func lineTaxBaseTotal(taxBaseStr, qtyStr string) *big.Rat {
@@ -464,14 +493,18 @@ func addLineTax(debitTax, creditTax *big.Rat, t Tax, debitStr, creditStr, taxBas
 	}
 }
 
-func checkDocumentTotalsWithLines(issues *Problems, prefix, netStr, taxStr, grossStr string, lineDebit, lineCredit, taxDebit, taxCredit *big.Rat, numLines int, checkNet, checkTax bool) {
+func checkDocumentTotalsWithLines(issues *Problems, prefix, netStr, taxStr, grossStr string, lineDebit, lineCredit, taxDebit, taxCredit *big.Rat, numLines int, settlementAllowance *big.Rat, checkNet, checkTax bool) {
 	checkDocumentTotals(issues, prefix, netStr, taxStr, grossStr)
 	net, tax := parseRat(netStr), parseRat(taxStr)
 	if numLines <= 0 {
 		return
 	}
-	// Rounding tolerance: up to 0.01 per line (minimum 0.01).
+	// Rounding tolerance: up to 0.01 per line, plus any declared header settlement discount
+	// (so a tiny 0.01 settlement can never mask an arbitrary NetTotal/TaxPayable discrepancy).
 	tol := big.NewRat(int64(numLines), 100)
+	if settlementAllowance != nil && settlementAllowance.Sign() > 0 {
+		tol = new(big.Rat).Add(tol, settlementAllowance)
+	}
 	if checkNet && net != nil {
 		lineNet := new(big.Rat).Sub(lineCredit, lineDebit)
 		lineNet.Abs(lineNet)

@@ -102,7 +102,32 @@ func newService(token string, log *slog.Logger) (*service, http.Handler) {
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.mcp }, nil)
 	mux.Handle("/mcp", s.requireToken(mcpHandler))
 
-	return s, s.logging(mux)
+	return s, s.logging(s.limitConcurrency(mux))
+}
+
+// limitConcurrency acquires a semaphore slot BEFORE Huma or the MCP handler reads up to 16 MiB
+// of request body into memory, bounding concurrent memory under request floods.
+func (s *service) limitConcurrency(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost &&
+			(strings.HasPrefix(r.URL.Path, "/v1/saft/") || r.URL.Path == "/mcp") &&
+			tokenMatch(bearerToken(r.Header.Get("Authorization")), s.token) {
+			release, err := s.acquireSlot(r.Context())
+			if err != nil {
+				if r.Context().Err() != nil {
+					http.Error(w, "request canceled", http.StatusRequestTimeout)
+					return
+				}
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"title":"Service Unavailable","status":503,"detail":"saftd is busy processing concurrent SAF-T requests; retry shortly"}`))
+				return
+			}
+			defer release()
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *service) authMiddleware(ctx huma.Context, next func(huma.Context)) {
@@ -277,6 +302,9 @@ func (s *service) httpError(err error) error {
 		return huma.Error422UnprocessableEntity("SAF-T (PT) 1.04_01 validation failed", details...)
 	}
 	if errors.Is(err, saft.ErrMalformedXML) {
+		if strings.Contains(err.Error(), "unsupported XML character encoding") {
+			return huma.Error400BadRequest("unsupported XML character encoding")
+		}
 		return huma.Error400BadRequest("invalid SAF-T XML: malformed syntax or structure")
 	}
 	// Never echo arbitrary raw error strings that could include XML input or sensitive fields.

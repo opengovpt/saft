@@ -175,7 +175,7 @@ func TestTheSchema(t *testing.T) {
 				`<AuditFile xmlns="urn:OECD:StandardAuditFile-Tax:PT_1.04_01" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="urn:OECD:StandardAuditFile-Tax:PT_1.04_01 saftpt1.04_01.xsd">`, 1), true},
 			{"padded-date-valid", strings.Replace(base, "<InvoiceDate>2026-03-10</InvoiceDate>", "<InvoiceDate> 2026-03-10 </InvoiceDate>", 1), true},
 			{"undeclared-attr-invalid", strings.Replace(base, "<Header>", `<Header foo="bar">`, 1), false},
-			{"xsi-nil-invalid", strings.Replace(base,
+			{"xsi-xmlns-decl-valid", strings.Replace(base,
 				`<AuditFile xmlns="urn:OECD:StandardAuditFile-Tax:PT_1.04_01">`,
 				`<AuditFile xmlns="urn:OECD:StandardAuditFile-Tax:PT_1.04_01" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">`, 1), true},
 			{"xsi-nil-on-leaf-invalid", strings.Replace(
@@ -187,8 +187,8 @@ func TestTheSchema(t *testing.T) {
 			{"period-00-invalid", strings.Replace(base, "<Period>3</Period>", "<Period>00</Period>", 1), false},
 			{"period-plus0-invalid", strings.Replace(base, "<Period>3</Period>", "<Period>+0</Period>", 1), false},
 			{"taxonomycode-00-on-GR-invalid", strings.Replace(base, "<GroupingCategory>GR</GroupingCategory>", "<GroupingCategory>GR</GroupingCategory><TaxonomyCode>00</TaxonomyCode>", 1), false},
-			{"shipto-location-after-address-invalid", strings.Replace(base, "<LocationID>L1</LocationID>\n          <Address>", "<Address>", 1), true}, // sanity before moving
-			{"shipto-location-after-address-actual-invalid", strings.Replace(
+			{"shipto-without-location-valid", strings.Replace(base, "<LocationID>L1</LocationID>\n          <Address>", "<Address>", 1), true},
+			{"shipto-location-after-address-invalid", strings.Replace(
 				strings.Replace(base, "<LocationID>L1</LocationID>\n          ", "", 1),
 				"</Address>\n        </ShipTo>", "</Address>\n          <LocationID>L1</LocationID>\n        </ShipTo>", 1), false},
 			{"xsd11-assert-gm-no-taxonomy", strings.Replace(base, "<TaxonomyCode>24</TaxonomyCode>", "", 1), false},

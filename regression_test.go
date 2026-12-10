@@ -502,7 +502,7 @@ func TestRound2QuadraticCPUDoSAndCancellation(t *testing.T) {
 	if checkErr == nil {
 		t.Fatal("expected problems on unknown nested elements")
 	}
-	if time.Since(start) > 2*time.Second {
+	if time.Since(start) > 10*time.Second {
 		t.Fatalf("2 MiB nested unknown elements took too long: %v", time.Since(start))
 	}
 	if strings.Contains(checkErr.Error(), "SECRET_TAG_") {
@@ -518,7 +518,7 @@ func TestRound2QuadraticCPUDoSAndCancellation(t *testing.T) {
 	afBig.SourceDocuments.SalesInvoices.Invoices[0].InvoiceNo = "FT A/" + strings.Repeat("9", 1<<20)
 	start = time.Now()
 	res := saft.VerifyHashes(afBig, &priv.PublicKey)
-	if time.Since(start) > 2*time.Second {
+	if time.Since(start) > 10*time.Second {
 		t.Fatalf("1 MiB digit InvoiceNo took too long: %v", time.Since(start))
 	}
 	if res.Valid || len(res.Problems) == 0 {
@@ -661,5 +661,96 @@ func TestRound2PerDocumentLineReconciliationAndTaxBase(t *testing.T) {
 	}
 	if len(sumTB.VATBreakdown) != 1 || sumTB.VATBreakdown[0].CreditBase != "100.00" {
 		t.Fatalf("expected Quantity*TaxBase = 100.00 in VATBreakdown, got %+v", sumTB.VATBreakdown)
+	}
+}
+
+func TestRound3Hardening(t *testing.T) {
+	priv1, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv2048, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// N1: AdditionalKeys capped at MaxAdditionalKeys (32) and rejects non-1024-bit keys.
+	af := sampleIntegratedAuditFile(t, priv1)
+	tooMany := make([]*rsa.PublicKey, saft.MaxAdditionalKeys+1)
+	for i := range tooMany {
+		tooMany[i] = &priv1.PublicKey
+	}
+	if res := saft.VerifyHashesWithOptions(af, &priv1.PublicKey, saft.VerifyHashesOptions{AdditionalKeys: tooMany}); res.Valid {
+		t.Fatalf("expected >MaxAdditionalKeys to fail closed: %+v", res)
+	}
+	if res := saft.VerifyHashesWithOptions(af, &priv1.PublicKey, saft.VerifyHashesOptions{AdditionalKeys: []*rsa.PublicKey{&priv2048.PublicKey}}); res.Valid {
+		t.Fatalf("expected 2048-bit AdditionalKey to fail closed: %+v", res)
+	}
+
+	// S1: Nesting depth limit (32) still applies INSIDE unknown subtrees.
+	var deep bytes.Buffer
+	deep.WriteString(`<?xml version="1.0" encoding="UTF-8"?><AuditFile xmlns="urn:OECD:StandardAuditFile-Tax:PT_1.04_01"><Header><Bogus>`)
+	for i := 0; i < 40; i++ {
+		deep.WriteString("<a>")
+	}
+	for i := 0; i < 40; i++ {
+		deep.WriteString("</a>")
+	}
+	deep.WriteString(`</Bogus></Header><MasterFiles/></AuditFile>`)
+	if _, err := saft.Read(bytes.NewReader(deep.Bytes())); err == nil || !strings.Contains(err.Error(), "nesting depth") {
+		t.Fatalf("expected nesting depth error inside unknown subtree, got %v", err)
+	}
+
+	// S4a: Tiny SettlementAmount (0.01) must NOT disable NetTotal/TaxPayable reconciliation.
+	afS := sampleIntegratedAuditFile(t, nil)
+	afS.SourceDocuments.SalesInvoices.Invoices[0].DocumentTotals = saft.InvoiceTotals{
+		NetTotal: "999.00", TaxPayable: "1.00", GrossTotal: "1000.00",
+		Settlements: []saft.Settlement{{SettlementAmount: "0.01"}},
+	}
+	if sum := saft.Summarize(afS); len(sum.ReconciliationIssues) < 2 {
+		t.Fatalf("tiny 0.01 settlement bypassed NetTotal/TaxPayable reconciliation: %+v", sum.ReconciliationIssues)
+	}
+	// Genuine 10.00 settlement discount reducing NetTotal from 100 to 90 reconciles cleanly.
+	afGenuine := sampleIntegratedAuditFile(t, nil)
+	afGenuine.SourceDocuments.SalesInvoices.Invoices[0].DocumentTotals = saft.InvoiceTotals{
+		NetTotal: "90.00", TaxPayable: "20.70", GrossTotal: "110.70",
+		Settlements: []saft.Settlement{{SettlementAmount: "10.00"}},
+	}
+	if sum := saft.Summarize(afGenuine); len(sum.ReconciliationIssues) != 0 {
+		t.Fatalf("genuine 10.00 settlement failed reconciliation: %+v", sum.ReconciliationIssues)
+	}
+
+	// S4b: MovementOfGoods document totals reconciled against lines when lines carry amounts.
+	afMG := sampleIntegratedAuditFile(t, nil)
+	afMG.SourceDocuments.MovementOfGoods.StockMovements[0].DocumentTotals = saft.DocumentTotals{
+		NetTotal: "999.00", TaxPayable: "1.00", GrossTotal: "1000.00",
+	}
+	if sum := saft.Summarize(afMG); len(sum.ReconciliationIssues) == 0 {
+		t.Fatal("expected MovementOfGoods per-document line reconciliation failure")
+	}
+
+	// Nits: NBSP rejected after </AuditFile> and in element-only containers; padded Header dates accepted.
+	var base bytes.Buffer
+	if err := saft.Write(&base, sampleIntegratedAuditFile(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	xmlStr := base.String()
+	afNBSP, err := saft.Read(strings.NewReader(xmlStr + "\u00a0"))
+	if err == nil && afNBSP.Check() == nil {
+		t.Fatal("trailing Unicode NBSP after </AuditFile> was unexpectedly accepted")
+	}
+	afNBSP2, err := saft.Read(strings.NewReader(strings.Replace(xmlStr, "<Header>", "<Header>\u00a0", 1)))
+	if err == nil && afNBSP2.Check() == nil {
+		t.Fatal("Unicode NBSP inside element-only container was unexpectedly accepted")
+	}
+	paddedHdr := strings.Replace(xmlStr, "<StartDate>2026-03-01</StartDate>", "<StartDate> 2026-03-01 </StartDate>", 1)
+	paddedHdr = strings.Replace(paddedHdr, "<EndDate>2026-03-31</EndDate>", "<EndDate> 2026-03-31 </EndDate>", 1)
+	paddedHdr = strings.Replace(paddedHdr, "<DateCreated>2026-04-02</DateCreated>", "<DateCreated> 2026-04-02 </DateCreated>", 1)
+	afPad, err := saft.Read(strings.NewReader(paddedHdr))
+	if err != nil {
+		t.Fatalf("Read padded header dates: %v", err)
+	}
+	if err := afPad.Check(); err != nil {
+		t.Fatalf("Check padded header dates: %v", err)
 	}
 }

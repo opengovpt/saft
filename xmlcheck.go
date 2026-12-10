@@ -506,8 +506,70 @@ type xmlFrame struct {
 	unknown  bool
 }
 
+func isXMLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func trimXMLBytes(b []byte) []byte {
+	start := 0
+	for start < len(b) && isXMLSpace(b[start]) {
+		start++
+	}
+	end := len(b)
+	for end > start && isXMLSpace(b[end-1]) {
+		end--
+	}
+	return b[start:end]
+}
+
+func trimXMLString(s string) string {
+	start := 0
+	for start < len(s) && isXMLSpace(s[start]) {
+		start++
+	}
+	end := len(s)
+	for end > start && isXMLSpace(s[end-1]) {
+		end--
+	}
+	return s[start:end]
+}
+
+// skipSubtree skips an unknown or leaf-child XML subtree in O(1) memory while still enforcing
+// maxXMLDepth and honoring ctx cancellation.
+func skipSubtree(ctx context.Context, dec *xml.Decoder, baseDepth int) error {
+	depth := baseDepth
+	tokCount := 0
+	for {
+		tokCount++
+		if tokCount&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		tok, err := dec.Token()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errors.New("malformed XML syntax")
+		}
+		switch tok.(type) {
+		case xml.StartElement:
+			depth++
+			if depth > maxXMLDepth {
+				return fmt.Errorf("XML nesting depth exceeds limit (%d)", maxXMLDepth)
+			}
+		case xml.EndElement:
+			depth--
+			if depth < baseDepth {
+				return nil
+			}
+		}
+	}
+}
+
 func isZeroIntText(s string) bool {
-	s = strings.TrimSpace(s)
+	s = trimXMLString(s)
 	if s == "" {
 		return false
 	}
@@ -601,15 +663,12 @@ func validateXMLStructureContext(ctx context.Context, raw []byte) (Problems, err
 			parent := &stack[len(stack)-1]
 			parent.hasChild = true
 
-			// Skip unknown subtrees or children of leaf elements in O(n) streaming time without
-			// building quadratic path strings or echoing attacker element names.
+			// Skip unknown subtrees or children of leaf elements in O(n) streaming time and O(1) memory
+			// while still enforcing maxXMLDepth and ctx cancellation (without echoing attacker tag names).
 			if parent.leafRule != nil {
 				ps.add(parent.path, "unexpected child element inside leaf element")
-				if err := dec.Skip(); err != nil {
-					if ctx.Err() != nil {
-						return nil, ctx.Err()
-					}
-					return nil, errors.New("malformed XML syntax")
+				if err := skipSubtree(ctx, dec, len(stack)+1); err != nil {
+					return nil, err
 				}
 				continue
 			}
@@ -624,11 +683,8 @@ func validateXMLStructureContext(ctx context.Context, raw []byte) (Problems, err
 			}
 			if idx < 0 {
 				ps.add(parent.path, "unknown child element")
-				if err := dec.Skip(); err != nil {
-					if ctx.Err() != nil {
-						return nil, ctx.Err()
-					}
-					return nil, errors.New("malformed XML syntax")
+				if err := skipSubtree(ctx, dec, len(stack)+1); err != nil {
+					return nil, err
 				}
 				continue
 			}
@@ -675,7 +731,7 @@ func validateXMLStructureContext(ctx context.Context, raw []byte) (Problems, err
 
 		case xml.CharData:
 			if closedRoot {
-				if len(bytes.TrimSpace(t)) != 0 {
+				if len(trimXMLBytes(t)) != 0 {
 					ps.add("AuditFile", "unexpected trailing content after closing </AuditFile>")
 					return ps, nil
 				}
@@ -687,7 +743,7 @@ func validateXMLStructureContext(ctx context.Context, raw []byte) (Problems, err
 					if top.textBuf.Len() < 1024 {
 						top.textBuf.Write(t)
 					}
-				} else if len(bytes.TrimSpace(t)) != 0 {
+				} else if len(trimXMLBytes(t)) != 0 {
 					ps.add(top.path, "unexpected character data inside element-only container")
 				}
 			}

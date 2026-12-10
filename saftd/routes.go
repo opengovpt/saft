@@ -172,11 +172,6 @@ func (s *service) registerRoutes() {
 		Summary:     "Validate a SAF-T (PT) 1.04_01 XML file",
 		Description: "Parses a SAF-T (PT) 1.04_01 XML document and checks XML structure, XSD rules, XSD 1.1 assertions, unique/keyref constraints and header-total reconciliation.",
 	}, func(ctx context.Context, in *xmlIn) (*validateOut, error) {
-		release, err := s.acquireSlot(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer release()
 		af, err := readSAFT(ctx, strings.NewReader(in.Body.XML), maxBody)
 		if err != nil {
 			return nil, err
@@ -214,11 +209,6 @@ func (s *service) registerRoutes() {
 		Summary:     "Summarize a SAF-T (PT) 1.04_01 XML file",
 		Description: "Computes exact rational-arithmetic document counts, Net/Tax/Gross totals, VAT breakdown by region/code/rate, and reconciliation issues.",
 	}, func(ctx context.Context, in *xmlIn) (*summarizeOut, error) {
-		release, err := s.acquireSlot(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer release()
 		af, err := readSAFT(ctx, strings.NewReader(in.Body.XML), maxBody)
 		if err != nil {
 			return nil, err
@@ -240,11 +230,6 @@ func (s *service) registerRoutes() {
 		Summary:     "Parse a SAF-T (PT) 1.04_01 XML file to JSON",
 		Description: "Decodes a SAF-T (PT) 1.04_01 XML document into its typed JSON AuditFile representation.",
 	}, func(ctx context.Context, in *xmlIn) (*parseOut, error) {
-		release, err := s.acquireSlot(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer release()
 		af, err := readSAFT(ctx, strings.NewReader(in.Body.XML), maxBody)
 		if err != nil {
 			return nil, err
@@ -269,11 +254,6 @@ func (s *service) registerRoutes() {
 		Summary:     "Build a validated SAF-T (PT) 1.04_01 XML file from JSON",
 		Description: "Validates a structured AuditFile against SAF-T (PT) 1.04_01 rules and renders schema-compliant XML.",
 	}, func(ctx context.Context, in *buildIn) (*buildOut, error) {
-		release, err := s.acquireSlot(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer release()
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -317,7 +297,7 @@ func (s *service) registerRoutes() {
 		Body struct {
 			XML                     string            `json:"xml" doc:"SAF-T (PT) 1.04_01 XML document."`
 			PublicKeyPEM            string            `json:"publicKeyPEM" doc:"Billing software vendor's PEM-encoded RSA public key or X.509 certificate."`
-			AdditionalPublicKeysPEM []string          `json:"additionalPublicKeysPEM,omitempty" doc:"Optional originating-software RSA public keys (PEM) for integrated (SourceBilling='I') documents."`
+			AdditionalPublicKeysPEM []string          `json:"additionalPublicKeysPEM,omitempty" maxItems:"32" doc:"Optional originating-software 1024-bit RSA public keys (PEM, max 32) for integrated (SourceBilling='I') documents."`
 			InitialHashes           map[string]string `json:"initialHashes,omitempty" doc:"Optional prior-document anchor hashes keyed by '<Type> <Series>' (e.g. 'FT A2026') for monthly or multiannual SAF-T slices."`
 			AllowUncertified        bool              `json:"allowUncertified,omitempty" doc:"Explicitly allow Hash='0' documents to be skipped before the first signed document in a series. Defaults to false (strict)."`
 		}
@@ -333,17 +313,8 @@ func (s *service) registerRoutes() {
 		Summary:     "Verify Portaria 363/2010 RSA-SHA1 document hash chains",
 		Description: "Verifies the RSA-SHA1 signature chain across SalesInvoices, MovementOfGoods and WorkingDocuments in a SAF-T XML file.",
 	}, func(ctx context.Context, in *verifyHashesIn) (*verifyHashesOut, error) {
-		release, err := s.acquireSlot(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer release()
-		af, err := readSAFT(ctx, strings.NewReader(in.Body.XML), maxBody)
-		if err != nil {
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if len(in.Body.AdditionalPublicKeysPEM) > saft.MaxAdditionalKeys {
+			return nil, huma.Error422UnprocessableEntity("too many additional RSA public keys (maximum 32)")
 		}
 		pub, err := saft.ParseRSAPublicKey([]byte(in.Body.PublicKeyPEM))
 		if err != nil {
@@ -352,10 +323,17 @@ func (s *service) registerRoutes() {
 		var addKeys []*rsa.PublicKey
 		for _, kpem := range in.Body.AdditionalPublicKeysPEM {
 			ak, err := saft.ParseRSAPublicKey([]byte(kpem))
-			if err != nil {
-				return nil, huma.Error422UnprocessableEntity("invalid additional RSA public key PEM")
+			if err != nil || ak.N == nil || ak.N.BitLen() != 1024 {
+				return nil, huma.Error422UnprocessableEntity("invalid additional 1024-bit RSA public key PEM")
 			}
 			addKeys = append(addKeys, ak)
+		}
+		af, err := readSAFT(ctx, strings.NewReader(in.Body.XML), maxBody)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		opts := saft.VerifyHashesOptions{
 			InitialHashes:    in.Body.InitialHashes,

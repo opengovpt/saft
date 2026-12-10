@@ -32,7 +32,7 @@ fmt.Println(summary.SalesInvoices.TotalGross, summary.VATBreakdown)
 # Validate, reconcile and summarize a SAF-T XML file from the terminal
 # Exit codes: 0 = valid, 1 = SAF-T validation failed, 2 = usage/IO/parse error
 cd saftd
-go run . check [--pub software-pubkey.pem] [--initial-hashes anchors.json] [--max-bytes 67108864] ../saft-2026-03.xml
+go run . check [--pub software-pubkey.pem] [--additional-pub vendor-pubkey.pem] [--initial-hashes anchors.json] [--allow-uncertified] [--max-bytes 67108864] ../saft-2026-03.xml
 
 # Serve HTTP API (OpenAPI) + MCP server locally
 export SAFTD_TOKEN=$(openssl rand -hex 24)
@@ -47,10 +47,10 @@ SAFTD_TOKEN=... go run . mcp --url http://127.0.0.1:8080/mcp
 
 ## Schema verification against AT's official XSD
 
-`TestTheSchema` validates integrated (`I`), billing-only (`F`), and maximal optional-field SAF-T files against AT's official `saftpt1.04_01.xsd` using `xmllint`:
+`TestTheSchema` validates integrated (`I`), billing-only (`F`), and maximal optional-field SAF-T files against AT's official `saftpt1.04_01.xsd` using `xmllint` and (when Python `xmlschema` is installed, enforced in CI via `SAFT_XSD11=1`) against the full unmodified XSD 1.1 schema including all `<xs:assert>` rules:
 
 ```sh
-SAFT_XSD=/path/to/saftpt1.04_01.xsd go test -v -run TestTheSchema ./...
+SAFT_XSD=/path/to/saftpt1.04_01.xsd SAFT_XSD11=1 go test -v -run TestTheSchema ./...
 ```
 
 ## License

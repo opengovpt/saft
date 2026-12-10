@@ -10,10 +10,15 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// stdio relays a running saftd's MCP tools over stdin and stdout for AI clients that start tools as programs.
+// Given neither SAFTD_TOKEN nor --url, it finds saftd app running on this computer via the app.json note in
+// os.UserConfigDir() (e.g. ~/.config/saftd/app.json on Linux, ~/Library/Application Support/saftd/app.json on macOS,
+// %AppData%\saftd\app.json on Windows).
 func stdio(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
 	address := fs.String("url", "http://127.0.0.1:8080/mcp", "the running saftd's MCP address")
@@ -24,16 +29,40 @@ func stdio(ctx context.Context, args []string) error {
 
 	token := os.Getenv("SAFTD_TOKEN")
 	_ = os.Unsetenv("SAFTD_TOKEN")
-	if token == "" {
-		return errors.New("set SAFTD_TOKEN to saftd's bearer token")
+	given := false
+	fs.Visit(func(f *flag.Flag) { given = given || f.Name == "url" })
+
+	var find func(context.Context) (note, error)
+	if token == "" && !given {
+		find = fromNote
+	} else {
+		if token == "" {
+			return errors.New("set SAFTD_TOKEN to saftd's bearer token")
+		}
+		if err := checkMCPURL(*address); err != nil {
+			return fmt.Errorf("saftd's address: %w", err)
+		}
+		find = at(*address, token)
 	}
-	if err := checkMCPURL(*address); err != nil {
-		return fmt.Errorf("saftd's address: %w", err)
-	}
-	if err := relay(ctx, *address, token, &mcp.StdioTransport{}); err != nil && ctx.Err() == nil {
+	if err := relay(ctx, find, &mcp.StdioTransport{}); err != nil && ctx.Err() == nil {
 		return err
 	}
 	return nil
+}
+
+func at(address, token string) func(context.Context) (note, error) {
+	return func(context.Context) (note, error) {
+		return note{URL: address, Token: token}, nil
+	}
+}
+
+func fromNote(ctx context.Context) (note, error) {
+	if n, err := readNote(); err == nil {
+		if _, ok := running(ctx, n); ok {
+			return n, nil
+		}
+	}
+	return note{}, errors.New("saftd app is not running on this computer: start saftd, or set SAFTD_TOKEN to a running saftd's token")
 }
 
 func checkMCPURL(raw string) error {
@@ -60,21 +89,59 @@ func checkMCPURL(raw string) error {
 	return fmt.Errorf("unsupported scheme %q", u.Scheme)
 }
 
-func relay(ctx context.Context, endpoint, token string, t mcp.Transport) error {
-	client := mcp.NewClient(&mcp.Implementation{Name: "saftd-mcp", Version: version()}, nil)
-	cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint: endpoint,
-		HTTPClient: &http.Client{
-			Transport: bearerTransport{token: token},
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
+func relay(ctx context.Context, find func(context.Context) (note, error), t mcp.Transport) error {
+	connect := func(cctx context.Context) (*mcp.ClientSession, error) {
+		first, err := find(cctx)
+		if err != nil {
+			return nil, err
+		}
+		client := mcp.NewClient(&mcp.Implementation{Name: "saftd-mcp", Version: version()}, nil)
+		return client.Connect(cctx, &mcp.StreamableClientTransport{
+			Endpoint: first.URL,
+			HTTPClient: &http.Client{
+				Transport: toSaftd{find: find},
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
 			},
-		},
-	}, nil)
+		}, nil)
+	}
+
+	var mu sync.Mutex
+	cs, err := connect(ctx)
 	if err != nil {
 		return err
 	}
-	defer cs.Close()
+	defer func() {
+		mu.Lock()
+		if cs != nil {
+			_ = cs.Close()
+		}
+		mu.Unlock()
+	}()
+
+	getSession := func() *mcp.ClientSession {
+		mu.Lock()
+		defer mu.Unlock()
+		return cs
+	}
+	reconnect := func(cctx context.Context, broken *mcp.ClientSession) (*mcp.ClientSession, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if cs != broken && cs != nil {
+			return cs, nil
+		}
+		if cs != nil {
+			_ = cs.Close()
+			cs = nil
+		}
+		next, err := connect(cctx)
+		if err != nil {
+			return nil, err
+		}
+		cs = next
+		return cs, nil
+	}
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "saftd", Version: version()},
 		&mcp.ServerOptions{Instructions: cs.InitializeResult().Instructions})
@@ -83,16 +150,61 @@ func relay(ctx context.Context, endpoint, token string, t mcp.Transport) error {
 			return err
 		}
 		server.AddTool(tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return cs.CallTool(ctx, &mcp.CallToolParams{Name: req.Params.Name, Arguments: req.Params.Arguments})
+			cur := getSession()
+			if cur == nil {
+				var rerr error
+				cur, rerr = reconnect(ctx, nil)
+				if rerr != nil {
+					return nil, rerr
+				}
+			}
+			res, err := cur.CallTool(ctx, &mcp.CallToolParams{Name: req.Params.Name, Arguments: req.Params.Arguments})
+			if err != nil && shouldReconnectRelay(err) {
+				next, rerr := reconnect(ctx, cur)
+				if rerr != nil {
+					return nil, err
+				}
+				return next.CallTool(ctx, &mcp.CallToolParams{Name: req.Params.Name, Arguments: req.Params.Arguments})
+			}
+			return res, err
 		})
 	}
 	return server.Run(ctx, t)
 }
 
-type bearerTransport struct{ token string }
+func shouldReconnectRelay(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, mcp.ErrConnectionClosed) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "session not found") || strings.Contains(s, "connection closed")
+}
 
-func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+// toSaftd routes each request to the saftd named by find with its bearer token.
+type toSaftd struct {
+	find func(context.Context) (note, error)
+}
+
+func (t toSaftd) RoundTrip(r *http.Request) (*http.Response, error) {
+	n, err := t.find(r.Context())
+	if err != nil {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return nil, err
+	}
+	u, err := url.Parse(n.URL)
+	if err != nil {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return nil, err
+	}
 	r = r.Clone(r.Context())
-	r.Header.Set("Authorization", "Bearer "+b.token)
+	r.URL.Scheme, r.URL.Host, r.Host = u.Scheme, u.Host, u.Host
+	r.Header.Set("Authorization", "Bearer "+n.Token)
 	return http.DefaultTransport.RoundTrip(r)
 }

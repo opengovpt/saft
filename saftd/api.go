@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"reflect"
@@ -33,35 +36,61 @@ All operations run locally and never transmit data to AT or any external service
 SAF-T files contain sensitive company ledgers, NIFs and customer records: show the user only what their task needs.`
 
 // maxBody caps HTTP JSON requests at 16 MiB. Over /mcp, the MCP Streamable HTTP
-// transport enforces its own 4 MiB ceiling, and the tool handler additionally enforces maxBody.
+// transport enforces a 4 MiB ceiling (mcpMaxBody).
 const (
 	maxBody          = 16 << 20
+	mcpMaxBody       = 4 << 20
 	maxConcurrentOps = 4
 )
 
-// Never echo input values in validation errors (may contain NIFs or full SAF-T XML).
+// Never echo input values, unexpected property keys, or raw JSON decode errors
+// (may contain NIFs, customer names, or full SAF-T XML).
 func init() {
 	huma.DefaultArrayNullable = false
 	newError := huma.NewError
 	huma.NewError = func(status int, msg string, errs ...error) huma.StatusError {
-		for _, e := range errs {
+		for i, e := range errs {
 			var d *huma.ErrorDetail
 			if errors.As(e, &d) {
 				d.Value = nil
+				if d.Message == "unexpected property" {
+					d.Location = "body"
+				} else if idx := strings.Index(d.Location, "initialHashes"); idx >= 0 && len(d.Location) > idx+len("initialHashes") {
+					d.Location = d.Location[:idx+len("initialHashes")]
+				}
+				if isJSONDecodeError(d.Message) {
+					d.Message = "invalid JSON input"
+				}
+			} else if e != nil && isJSONDecodeError(e.Error()) {
+				errs[i] = &huma.ErrorDetail{Location: "body", Message: "invalid JSON input"}
 			}
+		}
+		if isJSONDecodeError(msg) {
+			msg = "invalid JSON input"
 		}
 		return newError(status, msg, errs...)
 	}
 }
 
+func isJSONDecodeError(s string) bool {
+	return strings.HasPrefix(s, "json:") ||
+		strings.Contains(s, "cannot unmarshal") ||
+		strings.Contains(s, "invalid character") ||
+		strings.Contains(s, "invalid escape") ||
+		strings.Contains(s, "unexpected end of JSON") ||
+		strings.Contains(s, "unexpected EOF")
+}
+
 type service struct {
-	token  string
-	sem    chan struct{}
-	mcpSem chan struct{}
-	mux    *http.ServeMux
-	api    huma.API
-	mcp    *mcp.Server
-	log    *slog.Logger
+	token    string
+	appMode  bool
+	sem      chan struct{}
+	mcpSem   chan struct{}
+	mux      *http.ServeMux
+	unlogged func(*http.Request) bool
+	api      huma.API
+	mcp      *mcp.Server
+	log      *slog.Logger
 }
 
 func (s *service) acquireSlot(ctx context.Context) (func(), error) {
@@ -104,19 +133,29 @@ func newService(token string, log *slog.Logger) (*service, http.Handler) {
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.mcp }, &mcp.StreamableHTTPOptions{
 		Stateless:                    true,
 		PropagateRequestCancellation: true,
+		MaxRequestBodyBytes:          mcpMaxBody,
 	})
-	mux.Handle("/mcp", s.requireToken(mcpHandler))
+	mux.Handle("/mcp", s.requireToken(scrubMCPErrors(mcpHandler)))
 
 	return s, s.logging(s.limitConcurrency(mux))
 }
 
-// limitConcurrency acquires a semaphore slot BEFORE Huma or the MCP handler reads up to 16 MiB
-// of request body into memory, bounding concurrent memory under request floods.
+// limitConcurrency acquires a semaphore slot BEFORE Huma, /app/saft/inspect (in app mode only),
+// or the MCP handler reads multi-megabyte request bodies into memory, bounding concurrent memory under floods.
+// Small (<= 2 KiB) subscriptions/listen SSE streams do not hold one of the 4 heavy SAF-T slots so
+// connected MCP clients cannot starve SAF-T validations; scrubMCPErrors enforces the same 2 KiB cap.
 func (s *service) limitConcurrency(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost &&
-			(strings.HasPrefix(r.URL.Path, "/v1/saft/") || r.URL.Path == "/mcp") &&
-			tokenMatch(bearerToken(r.Header.Get("Authorization")), s.token) {
+		isLightListen := r.URL.Path == "/mcp" &&
+			r.Header.Get("Mcp-Method") == "subscriptions/listen"
+		heavyAPI := r.Method == http.MethodPost &&
+			(strings.HasPrefix(r.URL.Path, "/v1/saft/") || (r.URL.Path == "/mcp" && !isLightListen)) &&
+			tokenMatch(bearerToken(r.Header.Get("Authorization")), s.token)
+		heavyApp := s.appMode &&
+			r.Method == http.MethodPost &&
+			r.URL.Path == "/app/saft/inspect" &&
+			r.Header.Get("X-Saftd-App") == "1"
+		if heavyAPI || heavyApp {
 			release, err := s.acquireSlot(r.Context())
 			if err != nil {
 				if r.Context().Err() != nil {
@@ -135,12 +174,289 @@ func (s *service) limitConcurrency(next http.Handler) http.Handler {
 	})
 }
 
+const mcpListenMaxBody = 2 << 10
+
+// scrubMCPErrors enforces mcpMaxBody (or mcpListenMaxBody for subscriptions/listen) on POST /mcp
+// and scrubs any MCP SDK error message on the way out without delaying streaming SSE responses or
+// breaking JSON-RPC 4xx protocol negotiation (e.g. -32022 supported versions).
+func scrubMCPErrors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			next.ServeHTTP(w, r)
+			return
+		}
+		limit := int64(mcpMaxBody)
+		if r.Header.Get("Mcp-Method") == "subscriptions/listen" {
+			limit = mcpListenMaxBody
+		}
+		if r.Body != nil {
+			raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+			if err != nil {
+				http.Error(w, "invalid request body", http.StatusBadRequest)
+				return
+			}
+			if int64(len(raw)) > limit {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if !json.Valid(raw) {
+				http.Error(w, "invalid JSON-RPC request", http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		sw := &mcpScrubWriter{dst: w, header: make(http.Header), status: http.StatusOK}
+		next.ServeHTTP(sw, r)
+		sw.finish()
+	})
+}
+
+type mcpScrubWriter struct {
+	dst          http.ResponseWriter
+	header       http.Header
+	status       int
+	wroteHeader  bool
+	streamingSSE bool
+	lineBuf      bytes.Buffer
+	buf          bytes.Buffer
+}
+
+func (sw *mcpScrubWriter) Header() http.Header {
+	if sw.streamingSSE {
+		return sw.dst.Header()
+	}
+	return sw.header
+}
+
+func (sw *mcpScrubWriter) copyHeadersToDst() {
+	for k, vv := range sw.header {
+		if strings.EqualFold(k, "Content-Length") {
+			continue
+		}
+		sw.dst.Header()[k] = append([]string(nil), vv...)
+	}
+}
+
+func (sw *mcpScrubWriter) WriteHeader(code int) {
+	if sw.wroteHeader {
+		return
+	}
+	sw.wroteHeader = true
+	sw.status = code
+	ct := strings.ToLower(sw.header.Get("Content-Type"))
+	if code < 400 && strings.Contains(ct, "text/event-stream") {
+		sw.streamingSSE = true
+		sw.copyHeadersToDst()
+		sw.dst.WriteHeader(code)
+	}
+}
+
+func (sw *mcpScrubWriter) Write(p []byte) (int, error) {
+	if !sw.wroteHeader {
+		sw.WriteHeader(http.StatusOK)
+	}
+	if !sw.streamingSSE {
+		return sw.buf.Write(p)
+	}
+	_, _ = sw.lineBuf.Write(p)
+	for {
+		idx := bytes.IndexByte(sw.lineBuf.Bytes(), '\n')
+		if idx < 0 {
+			break
+		}
+		line := append([]byte(nil), sw.lineBuf.Next(idx+1)...)
+		if _, err := sw.dst.Write(scrubSSELine(line)); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+func (sw *mcpScrubWriter) Flush() {
+	if sw.streamingSSE {
+		if f, ok := sw.dst.(http.Flusher); ok {
+			f.Flush()
+		}
+	}
+}
+
+func (sw *mcpScrubWriter) finish() {
+	if sw.streamingSSE {
+		if sw.lineBuf.Len() > 0 {
+			_, _ = sw.dst.Write(scrubSSELine(sw.lineBuf.Bytes()))
+			sw.lineBuf.Reset()
+		}
+		if f, ok := sw.dst.(http.Flusher); ok {
+			f.Flush()
+		}
+		return
+	}
+	sw.copyHeadersToDst()
+	body := sw.buf.Bytes()
+	ct := strings.ToLower(sw.header.Get("Content-Type"))
+	if strings.Contains(ct, "application/json") {
+		if sw.status >= 400 {
+			if scrubbed, ok := scrubJSONRPCBytes(body); ok {
+				sw.dst.WriteHeader(sw.status)
+				_, _ = sw.dst.Write(scrubbed)
+				return
+			}
+			sw.dst.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			sw.dst.Header().Set("X-Content-Type-Options", "nosniff")
+			sw.dst.WriteHeader(sw.status)
+			_, _ = io.WriteString(sw.dst, safeMCPHTTPStatus(sw.status)+"\n")
+			return
+		}
+		if bytes.Contains(body, []byte(`"error"`)) {
+			if scrubbed, ok := scrubJSONRPCBytes(body); ok {
+				body = scrubbed
+			}
+		}
+		sw.dst.WriteHeader(sw.status)
+		_, _ = sw.dst.Write(body)
+		return
+	}
+	if sw.status >= 400 {
+		sw.dst.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		sw.dst.Header().Set("X-Content-Type-Options", "nosniff")
+		sw.dst.WriteHeader(sw.status)
+		_, _ = io.WriteString(sw.dst, safeMCPHTTPStatus(sw.status)+"\n")
+		return
+	}
+	sw.dst.WriteHeader(sw.status)
+	_, _ = sw.dst.Write(body)
+}
+
+func safeMCPHTTPStatus(code int) string {
+	switch code {
+	case http.StatusBadRequest:
+		return "invalid JSON-RPC request"
+	case http.StatusMethodNotAllowed:
+		return "method not allowed"
+	case http.StatusRequestEntityTooLarge:
+		return "request body too large"
+	case http.StatusUnsupportedMediaType:
+		return "unsupported media type"
+	case http.StatusNotAcceptable:
+		return "not acceptable"
+	default:
+		if s := http.StatusText(code); s != "" {
+			return strings.ToLower(s)
+		}
+		return "request error"
+	}
+}
+
+func safeJSONRPCMessage(code int64) string {
+	switch code {
+	case -32700:
+		return "parse error"
+	case -32600:
+		return "invalid request"
+	case -32601:
+		return "method not found"
+	case -32602:
+		return "invalid params"
+	case -32603:
+		return "internal error"
+	case -32022:
+		return "unsupported protocol version"
+	default:
+		return "JSON-RPC error"
+	}
+}
+
+func scrubJSONRPCBytes(raw []byte) ([]byte, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return raw, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return raw, false
+	}
+	if !scrubJSONRPCValue(v) {
+		return raw, false
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
+}
+
+func scrubJSONRPCValue(v any) bool {
+	changed := false
+	switch x := v.(type) {
+	case map[string]any:
+		if errObj, ok := x["error"].(map[string]any); ok {
+			var code int64
+			if num, ok := errObj["code"].(json.Number); ok {
+				code, _ = num.Int64()
+			}
+			errObj["message"] = safeJSONRPCMessage(code)
+			if code == -32022 {
+				if data, ok := errObj["data"].(map[string]any); ok {
+					if sup, ok := data["supported"]; ok {
+						errObj["data"] = map[string]any{"supported": sup}
+					} else {
+						delete(errObj, "data")
+					}
+				} else {
+					delete(errObj, "data")
+				}
+			} else {
+				delete(errObj, "data")
+			}
+			changed = true
+		}
+	case []any:
+		for _, item := range x {
+			if scrubJSONRPCValue(item) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func scrubSSELine(line []byte) []byte {
+	hasLF := bytes.HasSuffix(line, []byte("\n"))
+	body := bytes.TrimSuffix(line, []byte("\n"))
+	hasCR := bytes.HasSuffix(body, []byte("\r"))
+	body = bytes.TrimSuffix(body, []byte("\r"))
+	if !bytes.HasPrefix(body, []byte("data:")) {
+		return line
+	}
+	payload := bytes.TrimSpace(body[len("data:"):])
+	if !bytes.Contains(payload, []byte(`"error"`)) {
+		return line
+	}
+	scrubbed, ok := scrubJSONRPCBytes(payload)
+	if !ok {
+		return line
+	}
+	out := make([]byte, 0, len(scrubbed)+8)
+	out = append(out, "data: "...)
+	out = append(out, scrubbed...)
+	if hasCR {
+		out = append(out, '\r')
+	}
+	if hasLF {
+		out = append(out, '\n')
+	}
+	return out
+}
+
 func (s *service) authMiddleware(ctx huma.Context, next func(huma.Context)) {
 	if ctx.Operation() == nil {
 		next(ctx)
 		return
 	}
 	if !tokenMatch(bearerToken(ctx.Header("Authorization")), s.token) {
+		ctx.SetHeader("WWW-Authenticate", `Bearer realm="saftd"`)
 		huma.WriteErr(s.api, ctx, http.StatusUnauthorized, "valid bearer token required")
 		return
 	}
@@ -150,6 +466,7 @@ func (s *service) authMiddleware(ctx huma.Context, next func(huma.Context)) {
 func (s *service) requireToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !tokenMatch(bearerToken(r.Header.Get("Authorization")), s.token) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="saftd"`)
 			http.Error(w, "valid bearer token required", http.StatusUnauthorized)
 			return
 		}
@@ -162,6 +479,9 @@ func (s *service) logging(next http.Handler) http.Handler {
 		start := time.Now()
 		rw := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rw, r)
+		if s.unlogged != nil && s.unlogged(r) && rw.status < 400 {
+			return
+		}
 		s.log.Info("http", "method", r.Method, "path", r.URL.Path, "status", rw.status, "dur", time.Since(start).Round(time.Millisecond))
 	})
 }
@@ -191,10 +511,12 @@ func bearerToken(hdr string) string {
 }
 
 func tokenMatch(got, want string) bool {
-	if want == "" || len(got) != len(want) {
+	if want == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+	gh := sha256.Sum256([]byte(got))
+	wh := sha256.Sum256([]byte(want))
+	return subtle.ConstantTimeCompare(gh[:], wh[:]) == 1
 }
 
 func add[I, O any](s *service, op huma.Operation, run func(context.Context, *I) (*O, error)) {
@@ -257,7 +579,16 @@ func add[I, O any](s *service, op huma.Operation, run func(context.Context, *I) 
 		res := &huma.ValidateResult{}
 		huma.Validate(reg, rules, huma.NewPathBuffer(make([]byte, 0, 128), 0), huma.ModeWriteToServer, raw, res)
 		if len(res.Errors) > 0 {
-			return toolError(huma.Error422UnprocessableEntity("validation failed", res.Errors...)), nil
+			se := huma.Error422UnprocessableEntity("validation failed", res.Errors...)
+			var m *huma.ErrorModel
+			if errors.As(se, &m) {
+				for _, d := range m.Errors {
+					if d != nil && d.Message == "unexpected property" {
+						d.Location = ""
+					}
+				}
+			}
+			return toolError(se), nil
 		}
 		if err := json.Unmarshal(args, target); err != nil {
 			return toolError(huma.Error400BadRequest("the arguments do not fit the tool's input")), nil

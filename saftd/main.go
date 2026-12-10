@@ -1,10 +1,13 @@
-// Command saftd exposes Portugal's SAF-T (PT) 1.04_01 (Portaria n.º 302/2016) library as an
-// HTTP API (OpenAPI 3.1/3.0.3), an MCP server, and a local CLI auditor.
+// Command saftd exposes Portugal's SAF-T (PT) 1.04_01 (Portaria n.º 302/2016) library as a
+// local browser app, an HTTP API (OpenAPI 3.1/3.0.3), an MCP server, and a local CLI auditor.
 //
+//	saftd app      on your own computer: serve the API and open saftd's page in your browser to
+//	               validate, reconcile, summarize, and verify hashes locally; running saftd alone does the same
 //	saftd serve    serve the HTTP API and MCP endpoint (/mcp)
 //	saftd openapi  print the OpenAPI document (3.1, or 3.0.3 with --3.0)
-//	saftd mcp      relay a running saftd's MCP tools over stdin/stdout
+//	saftd mcp      relay a running saftd's MCP tools over stdin/stdout (finds saftd app automatically)
 //	saftd check    validate, reconcile, optionally verify RSA-SHA1 hashes, and summarize a SAF-T XML file
+//	saftd version  print saftd's version
 package main
 
 import (
@@ -41,16 +44,18 @@ func (e *exitError) Unwrap() error { return e.err }
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	if len(os.Args) < 2 {
-		log.Error("usage: saftd serve | openapi | mcp | check")
-		os.Exit(2)
+	// With no command (e.g. double-clicking the downloaded binary), saftd runs as saftd app.
+	cmd, args := "app", []string(nil)
+	if len(os.Args) > 1 {
+		cmd, args = os.Args[1], os.Args[2:]
 	}
-	cmd, args := os.Args[1], os.Args[2:]
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := untilAskedToEnd(context.Background())
 	defer stop()
 
 	var err error
 	switch cmd {
+	case "app":
+		err = runApp(ctx, log, args, os.Stderr)
 	case "serve":
 		err = serve(ctx, log, args)
 	case "openapi":
@@ -59,8 +64,10 @@ func main() {
 		err = stdio(ctx, args)
 	case "check":
 		err = runCheck(ctx, args)
+	case "version", "--version":
+		fmt.Printf("saftd %s\n", version())
 	default:
-		err = &exitError{code: 2, err: fmt.Errorf("unknown command %q: saftd serve | openapi | mcp | check", cmd)}
+		err = &exitError{code: 2, err: fmt.Errorf("unknown command %q: saftd app | serve | openapi | mcp | check | version", cmd)}
 	}
 	if err != nil {
 		code := 2
@@ -73,9 +80,49 @@ func main() {
 	}
 }
 
+func untilAskedToEnd(ctx context.Context) (context.Context, context.CancelFunc) {
+	asks := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		asks = append(asks, syscall.SIGHUP)
+	}
+	return signal.NotifyContext(ctx, asks...)
+}
+
+func validateToken(token string) error {
+	if len(token) < 24 {
+		return errors.New("set SAFTD_TOKEN to at least 24 characters (openssl rand -hex 24)")
+	}
+	if strings.TrimSpace(token) != token {
+		return errors.New("SAFTD_TOKEN must not start or end with whitespace")
+	}
+	distinct := map[rune]struct{}{}
+	for _, r := range token {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("SAFTD_TOKEN must not contain control characters")
+		}
+		distinct[r] = struct{}{}
+	}
+	if len(distinct) < 8 || isPeriodicToken(token) {
+		return errors.New("SAFTD_TOKEN is too weak (use openssl rand -hex 24)")
+	}
+	return nil
+}
+
+func isPeriodicToken(s string) bool {
+	for p := 1; p <= len(s)/2 && p <= 8; p++ {
+		if len(s)%p != 0 {
+			continue
+		}
+		if strings.Repeat(s[:p], len(s)/p) == s {
+			return true
+		}
+	}
+	return false
+}
+
 func serve(ctx context.Context, log *slog.Logger, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	addr := fs.String("addr", "127.0.0.1:8080", "address to listen on")
+	addr := fs.String("addr", "127.0.0.1:8080", "address to listen on (use TLS proxy for non-loopback)")
 	_ = fs.Parse(args)
 	if fs.NArg() > 0 {
 		return &exitError{code: 2, err: errors.New("serve takes no positional arguments")}
@@ -83,14 +130,21 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 
 	token := os.Getenv("SAFTD_TOKEN")
 	_ = os.Unsetenv("SAFTD_TOKEN")
-	if len(token) < 24 {
-		return &exitError{code: 2, err: errors.New("set SAFTD_TOKEN to at least 24 characters (openssl rand -hex 24)")}
+	if err := validateToken(token); err != nil {
+		return &exitError{code: 2, err: err}
+	}
+	if host, _, err := net.SplitHostPort(*addr); err != nil || !loopback(host) {
+		log.Warn("binding non-loopback address over plain HTTP; place TLS in front for remote callers", "addr", *addr)
 	}
 	_, h := newService(token, log)
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		return err
 	}
+	return serveOn(ctx, log, ln, h)
+}
+
+func serveOn(ctx context.Context, log *slog.Logger, ln net.Listener, h http.Handler) error {
 	srv := &http.Server{
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -193,6 +247,9 @@ func runCheck(ctx context.Context, args []string) error {
 
 	af, err := readSAFT(ctx, r, *maxBytes)
 	if err != nil {
+		if errors.Is(err, saft.ErrTooLarge) {
+			return &exitError{code: 2, err: fmt.Errorf("%w (pass --max-bytes with a larger byte limit)", err)}
+		}
 		return &exitError{code: 2, err: err}
 	}
 	if err := ctx.Err(); err != nil {

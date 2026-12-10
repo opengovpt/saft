@@ -177,7 +177,7 @@ func TestHTTPAndMCPEndToEnd(t *testing.T) {
 	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
 	cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:   srv.URL + "/mcp",
-		HTTPClient: &http.Client{Transport: bearerTransport{token: testToken}},
+		HTTPClient: &http.Client{Transport: toSaftd{find: at(srv.URL+"/mcp", testToken)}},
 	}, nil)
 	if err != nil {
 		t.Fatalf("MCP connect: %v", err)
@@ -508,7 +508,7 @@ func TestRound2DaemonHardening(t *testing.T) {
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "r4-sem-test", Version: "0"}, nil)
 	cs, err := mcpClient.Connect(mcpCtx, &mcp.StreamableClientTransport{
 		Endpoint:   srv.URL + "/mcp",
-		HTTPClient: &http.Client{Transport: bearerTransport{token: testToken}},
+		HTTPClient: &http.Client{Transport: toSaftd{find: at(srv.URL+"/mcp", testToken)}},
 	}, nil)
 	if err != nil {
 		for k := 0; k < maxConcurrentOps; k++ {

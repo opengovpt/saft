@@ -2,8 +2,10 @@ package saft_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -368,5 +370,296 @@ func TestPortariaReconciliationAndSummaryEdgeCases(t *testing.T) {
 	af.SourceDocuments.SalesInvoices.Invoices[0].InvoiceType = "ZZ"
 	if err := af.Check(); err == nil {
 		t.Fatal("mutating exported saft.InvoiceTypes affected Check()")
+	}
+}
+
+func TestRound2HashSecurityAndIntegratedKeys(t *testing.T) {
+	priv1, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv2, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. SourceBilling="M" with Hash="0" must fail closed (Despacho 8632/2014 §2.4.2).
+	af := sampleIntegratedAuditFile(t, priv1)
+	af.SourceDocuments.SalesInvoices.Invoices[2].DocumentStatus.SourceBilling = "M"
+	af.SourceDocuments.SalesInvoices.Invoices[2].Hash = "0"
+	if res := saft.VerifyHashes(af, &priv1.PublicKey); res.Valid || res.Skipped != 0 {
+		t.Fatalf("SourceBilling=M with Hash=0 must fail closed: %+v", res)
+	}
+
+	// 2. SoftwareCertificateNumber=0 with Hash="0" must fail closed unless AllowUncertified is explicitly true.
+	af0 := sampleIntegratedAuditFile(t, nil)
+	af0.Header.SoftwareCertificateNumber = 0
+	if res := saft.VerifyHashes(af0, &priv1.PublicKey); res.Valid || res.Skipped != 0 {
+		t.Fatalf("SoftwareCertificateNumber=0 must not silently bypass verification: %+v", res)
+	}
+	if res := saft.VerifyHashesWithOptions(af0, &priv1.PublicKey, saft.VerifyHashesOptions{AllowUncertified: true}); !res.Valid || res.Skipped != 5 {
+		t.Fatalf("explicit AllowUncertified=true should skip 5 docs, got %+v", res)
+	}
+
+	// 3. SourceBilling="I" integrated doc signed by originating vendor priv2:
+	//    fails with only priv1, passes when priv2 is provided in AdditionalKeys.
+	afI := sampleIntegratedAuditFile(t, priv1)
+	hForeign, err := saft.SignHash("2026-03-16", "2026-03-16T09:00:00", "NC A2026/1", "24.60", "", priv2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afI.SourceDocuments.SalesInvoices.Invoices[2].DocumentStatus.SourceBilling = "I"
+	afI.SourceDocuments.SalesInvoices.Invoices[2].HashControl = "9999.1"
+	afI.SourceDocuments.SalesInvoices.Invoices[2].Hash = hForeign
+	if res := saft.VerifyHashes(afI, &priv1.PublicKey); res.Valid || len(res.Problems) != 1 || !strings.Contains(res.Problems[0].Message, "SourceBilling='I'") {
+		t.Fatalf("expected explicit SourceBilling='I' unverified failure, got %+v", res)
+	}
+	if res := saft.VerifyHashesWithOptions(afI, &priv1.PublicKey, saft.VerifyHashesOptions{
+		AdditionalKeys: []*rsa.PublicKey{&priv2.PublicKey},
+	}); !res.Valid || res.Checked != 5 {
+		t.Fatalf("expected SourceBilling='I' to verify with AdditionalKeys, got %+v", res)
+	}
+
+	// 4. VerifyHashes fails closed on nil, absent SourceDocuments, empty SourceDocuments, truncated XML, and structural errors.
+	if res := saft.VerifyHashes(nil, &priv1.PublicKey); res.Valid {
+		t.Fatalf("nil AuditFile must fail closed: %+v", res)
+	}
+	afNoSD := sampleIntegratedAuditFile(t, priv1)
+	afNoSD.SourceDocuments = nil
+	if res := saft.VerifyHashes(afNoSD, &priv1.PublicKey); res.Valid {
+		t.Fatalf("nil SourceDocuments must fail closed: %+v", res)
+	}
+	afEmptySD := sampleIntegratedAuditFile(t, priv1)
+	afEmptySD.SourceDocuments = &saft.SourceDocuments{}
+	if res := saft.VerifyHashes(afEmptySD, &priv1.PublicKey); res.Valid {
+		t.Fatalf("empty SourceDocuments (0 signable docs) must fail closed: %+v", res)
+	}
+
+	var buf bytes.Buffer
+	if err := saft.Write(&buf, sampleIntegratedAuditFile(t, priv1)); err != nil {
+		t.Fatal(err)
+	}
+	renamed := strings.Replace(buf.String(), "<SourceDocuments>", "<SourceDocumentsX>", 1)
+	renamed = strings.Replace(renamed, "</SourceDocuments>", "</SourceDocumentsX>", 1)
+	afRen, err := saft.Read(strings.NewReader(renamed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := saft.VerifyHashes(afRen, &priv1.PublicKey); res.Valid {
+		t.Fatalf("structurally broken <SourceDocumentsX> must fail VerifyHashes: %+v", res)
+	}
+	if sum := saft.Summarize(afRen); len(sum.ReconciliationIssues) == 0 {
+		t.Fatalf("structurally broken <SourceDocumentsX> must warn in Summarize: %+v", sum)
+	}
+
+	saturated := strings.Replace(buf.String(), "</MasterFiles>", strings.Repeat("<Bogus/>", 1005)+"</MasterFiles>", 1)
+	afSat, err := saft.Read(strings.NewReader(saturated))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := saft.VerifyHashes(afSat, &priv1.PublicKey); res.Valid {
+		t.Fatalf("saturated XML must fail VerifyHashes: %+v", res)
+	}
+	if sum := saft.Summarize(afSat); len(sum.ReconciliationIssues) == 0 {
+		t.Fatalf("saturated XML must warn in Summarize: %+v", sum)
+	}
+
+	// 5. Sub-cent GrossTotal ("123.004") must not falsely verify against a signature over "123.00".
+	afSub := sampleIntegratedAuditFile(t, priv1)
+	afSub.SourceDocuments.SalesInvoices.Invoices[0].DocumentTotals.GrossTotal = "123.004"
+	if res := saft.VerifyHashes(afSub, &priv1.PublicKey); res.Valid {
+		t.Fatalf("sub-cent GrossTotal 123.004 unexpectedly verified against 123.00 signature: %+v", res)
+	}
+	afExact := sampleIntegratedAuditFile(t, priv1)
+	afExact.SourceDocuments.SalesInvoices.Invoices[0].DocumentTotals.GrossTotal = "123.000"
+	if res := saft.VerifyHashes(afExact, &priv1.PublicKey); !res.Valid {
+		t.Fatalf("exact 2-decimal GrossTotal 123.000 should verify: %+v", res)
+	}
+}
+
+func TestRound2QuadraticCPUDoSAndCancellation(t *testing.T) {
+	// 1. Deeply nested long-name unknown elements + <a/> flood must run in linear time and never echo unknown tag names.
+	var b bytes.Buffer
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><AuditFile xmlns="urn:OECD:StandardAuditFile-Tax:PT_1.04_01"><Header>`)
+	secretTag := "SECRET_TAG_" + strings.Repeat("Z", 180)
+	for i := 0; i < 20; i++ {
+		b.WriteString("<" + secretTag + ">")
+	}
+	for b.Len() < (2<<20)-5000 {
+		b.WriteString("<a/>")
+	}
+	for i := 0; i < 20; i++ {
+		b.WriteString("</" + secretTag + ">")
+	}
+	b.WriteString(`</Header><MasterFiles/></AuditFile>`)
+
+	start := time.Now()
+	af, err := saft.Read(bytes.NewReader(b.Bytes()))
+	if err != nil {
+		t.Fatalf("Read longpath: %v", err)
+	}
+	checkErr := af.Check()
+	if checkErr == nil {
+		t.Fatal("expected problems on unknown nested elements")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("2 MiB nested unknown elements took too long: %v", time.Since(start))
+	}
+	if strings.Contains(checkErr.Error(), "SECRET_TAG_") {
+		t.Fatalf("unknown element name leaked into error: %s", checkErr.Error())
+	}
+
+	// 2. Oversized digit sequence in InvoiceNo must not cause quadratic big.Int CPU or huge error echo.
+	priv, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afBig := sampleIntegratedAuditFile(t, priv)
+	afBig.SourceDocuments.SalesInvoices.Invoices[0].InvoiceNo = "FT A/" + strings.Repeat("9", 1<<20)
+	start = time.Now()
+	res := saft.VerifyHashes(afBig, &priv.PublicKey)
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("1 MiB digit InvoiceNo took too long: %v", time.Since(start))
+	}
+	if res.Valid || len(res.Problems) == 0 {
+		t.Fatalf("expected hash verification failure on tampered InvoiceNo, got %+v", res)
+	}
+	for _, p := range res.Problems {
+		if len(p.Field) > 100 {
+			t.Fatalf("VerifyHashes echoed oversized InvoiceNo in Problem.Field (len=%d)", len(p.Field))
+		}
+	}
+
+	// 3. Context cancellation honored by ReadLimitContext and VerifyHashesContext.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := saft.ReadLimitContext(ctx, bytes.NewReader(b.Bytes()), saft.DefaultMaxReadBytes); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from ReadLimitContext, got %v", err)
+	}
+	hRes := saft.VerifyHashesContext(ctx, sampleIntegratedAuditFile(t, priv), &priv.PublicKey, saft.VerifyHashesOptions{})
+	if hRes.Valid {
+		t.Fatalf("expected canceled VerifyHashesContext to return Valid=false, got %+v", hRes)
+	}
+}
+
+func TestRound2XSDResidualGapsAndLexicalForms(t *testing.T) {
+	var base bytes.Buffer
+	if err := saft.Write(&base, sampleIntegratedAuditFile(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	xmlStr := base.String()
+
+	// Valid forms that MUST be accepted: xsi:schemaLocation, padded date & dateTime.
+	validCases := []struct {
+		name string
+		xml  string
+	}{
+		{"xsi:schemaLocation", strings.Replace(xmlStr,
+			`<AuditFile xmlns="urn:OECD:StandardAuditFile-Tax:PT_1.04_01">`,
+			`<AuditFile xmlns="urn:OECD:StandardAuditFile-Tax:PT_1.04_01" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="urn:OECD:StandardAuditFile-Tax:PT_1.04_01 saftpt1.04_01.xsd">`, 1)},
+		{"padded-date-and-datetime", strings.Replace(
+			strings.Replace(xmlStr, "<InvoiceDate>2026-03-10</InvoiceDate>", "<InvoiceDate> 2026-03-10 </InvoiceDate>", 1),
+			"<SystemEntryDate>2026-03-10T10:00:00</SystemEntryDate>", "<SystemEntryDate> 2026-03-10T10:00:00 </SystemEntryDate>", 1)},
+	}
+	for _, tc := range validCases {
+		t.Run("valid-"+tc.name, func(t *testing.T) {
+			af, err := saft.Read(strings.NewReader(tc.xml))
+			if err != nil {
+				t.Fatalf("Read failed: %v", err)
+			}
+			if err := af.Check(); err != nil {
+				t.Fatalf("Check failed: %v", err)
+			}
+		})
+	}
+
+	// Invalid forms that MUST be rejected.
+	invalidCases := []struct {
+		name string
+		xml  string
+	}{
+		{"undeclared-attr", strings.Replace(xmlStr, "<Header>", `<Header foo="bar">`, 1)},
+		{"xsi-nil", strings.Replace(
+			strings.Replace(xmlStr, `<AuditFile xmlns="urn:OECD:StandardAuditFile-Tax:PT_1.04_01">`, `<AuditFile xmlns="urn:OECD:StandardAuditFile-Tax:PT_1.04_01" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">`, 1),
+			"<Period>3</Period>", `<Period xsi:nil="true"/>`, 1)},
+		{"element-only-text", strings.Replace(xmlStr, "<Header>", "<Header>stray", 1)},
+		{"period-00", strings.Replace(xmlStr, "<Period>3</Period>", "<Period>00</Period>", 1)},
+		{"period-plus0", strings.Replace(xmlStr, "<Period>3</Period>", "<Period>+0</Period>", 1)},
+		{"period-minus0", strings.Replace(xmlStr, "<Period>3</Period>", "<Period>-0</Period>", 1)},
+		{"taxonomycode-00", strings.Replace(xmlStr, "<GroupingCategory>GR</GroupingCategory>", "<GroupingCategory>GR</GroupingCategory><TaxonomyCode>00</TaxonomyCode>", 1)},
+		{"taxonomycode-plus0", strings.Replace(xmlStr, "<GroupingCategory>GR</GroupingCategory>", "<GroupingCategory>GR</GroupingCategory><TaxonomyCode>+0</TaxonomyCode>", 1)},
+		{"shipto-location-after-address", strings.Replace(xmlStr, "</CustomerID>", "</CustomerID><ShipTo><Address><AddressDetail>Rua 1</AddressDetail><City>Lisboa</City><PostalCode>1000-001</PostalCode><Country>PT</Country></Address><LocationID>L1</LocationID></ShipTo>", 1)},
+		{"shipto-warehouse-after-address", strings.Replace(xmlStr, "</CustomerID>", "</CustomerID><ShipTo><Address><AddressDetail>Rua 1</AddressDetail><City>Lisboa</City><PostalCode>1000-001</PostalCode><Country>PT</Country></Address><WarehouseID>W1</WarehouseID></ShipTo>", 1)},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid-"+tc.name, func(t *testing.T) {
+			af, err := saft.Read(strings.NewReader(tc.xml))
+			if err != nil {
+				return
+			}
+			if err := af.Check(); err == nil {
+				t.Fatalf("Read+Check unexpectedly accepted %s", tc.name)
+			}
+		})
+	}
+
+	// Unsupported charset reports a clear encoding error.
+	badEnc := strings.Replace(xmlStr, `encoding="UTF-8"`, `encoding="Shift_JIS"`, 1)
+	if _, err := saft.Read(strings.NewReader(badEnc)); err == nil || !strings.Contains(err.Error(), "unsupported XML character encoding") {
+		t.Fatalf("expected clear unsupported encoding error, got %v", err)
+	}
+}
+
+func TestRound2PerDocumentLineReconciliationAndTaxBase(t *testing.T) {
+	// R12: Declared NetTotal=999, Tax=1, Gross=1000 against line CreditAmount=100 (23% VAT) must flag NetTotal & TaxPayable.
+	af := sampleIntegratedAuditFile(t, nil)
+	af.SourceDocuments.SalesInvoices.Invoices[0].DocumentTotals = saft.InvoiceTotals{
+		NetTotal: "999.00", TaxPayable: "1.00", GrossTotal: "1000.00",
+	}
+	sum := saft.Summarize(af)
+	var sawNet, sawTax bool
+	for _, p := range sum.ReconciliationIssues {
+		if strings.HasSuffix(p.Field, "DocumentTotals.NetTotal") {
+			sawNet = true
+		}
+		if strings.HasSuffix(p.Field, "DocumentTotals.TaxPayable") {
+			sawTax = true
+		}
+	}
+	if !sawNet || !sawTax {
+		t.Fatalf("expected both NetTotal and TaxPayable line reconciliation issues, got %+v", sum.ReconciliationIssues)
+	}
+
+	// R14: Correct NetTotal=100, wrong TaxPayable=99 (Gross=199) on 23% line must flag TaxPayable.
+	af2 := sampleIntegratedAuditFile(t, nil)
+	af2.SourceDocuments.SalesInvoices.Invoices[0].DocumentTotals = saft.InvoiceTotals{
+		NetTotal: "100.00", TaxPayable: "99.00", GrossTotal: "199.00",
+	}
+	sum2 := saft.Summarize(af2)
+	if len(sum2.ReconciliationIssues) == 0 || !strings.Contains(sum2.ReconciliationIssues[0].Field, "TaxPayable") {
+		t.Fatalf("expected TaxPayable line reconciliation issue, got %+v", sum2.ReconciliationIssues)
+	}
+
+	// TaxBase unit taxable value (Portaria 302/2016 4.1.4.19.8): Quantity=2 * TaxBase=50.00 = 100.00 taxable base -> Tax=23.00, Net=0.00, Gross=23.00.
+	afTB := sampleIntegratedAuditFile(t, nil)
+	afTB.SourceDocuments.SalesInvoices.Invoices = afTB.SourceDocuments.SalesInvoices.Invoices[:1]
+	afTB.SourceDocuments.SalesInvoices.NumberOfEntries = 1
+	afTB.SourceDocuments.SalesInvoices.TotalDebit = "0.00"
+	afTB.SourceDocuments.SalesInvoices.TotalCredit = "0.00"
+	inv := &afTB.SourceDocuments.SalesInvoices.Invoices[0]
+	inv.Lines[0].Quantity = "2"
+	inv.Lines[0].UnitPrice = "0.00"
+	inv.Lines[0].TaxBase = "50.00"
+	inv.Lines[0].CreditAmount = "0.00"
+	inv.DocumentTotals = saft.InvoiceTotals{NetTotal: "0.00", TaxPayable: "23.00", GrossTotal: "23.00"}
+	if err := afTB.Check(); err != nil {
+		t.Fatalf("valid TaxBase file failed Check: %v", err)
+	}
+	sumTB := saft.Summarize(afTB)
+	if len(sumTB.ReconciliationIssues) != 0 {
+		t.Fatalf("valid TaxBase file had unexpected reconciliation issues: %+v", sumTB.ReconciliationIssues)
+	}
+	if len(sumTB.VATBreakdown) != 1 || sumTB.VATBreakdown[0].CreditBase != "100.00" {
+		t.Fatalf("expected Quantity*TaxBase = 100.00 in VATBreakdown, got %+v", sumTB.VATBreakdown)
 	}
 }

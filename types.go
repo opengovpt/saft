@@ -11,6 +11,7 @@ type AuditFile struct {
 	GeneralLedgerEntries *GeneralLedgerEntries `xml:"GeneralLedgerEntries,omitempty" json:"generalLedgerEntries,omitempty"`
 	SourceDocuments      *SourceDocuments      `xml:"SourceDocuments,omitempty" json:"sourceDocuments,omitempty"`
 	xmlProblems          Problems
+	truncated            bool
 }
 
 // Header is AuditFile.Header.

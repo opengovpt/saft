@@ -10,6 +10,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -20,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -144,18 +146,37 @@ func openapi(args []string) error {
 	return err
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
 func runCheck(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
 	pubPath := fs.String("pub", "", "optional PEM/DER RSA public key to verify Portaria 363/2010 hash chains")
-	anchorsPath := fs.String("initial-hashes", "", "optional JSON file mapping '<Type> <Series>' to prior-document anchor Hash")
-	allowUncertFlag := fs.Bool("allow-uncertified", false, "allow Hash='0' documents to be skipped even when SoftwareCertificateNumber > 0")
+	var addPubPaths stringSliceFlag
+	fs.Var(&addPubPaths, "additional-pub", "optional originating-software RSA public key PEM/DER for integrated SourceBilling='I' documents (repeatable; requires --pub)")
+	anchorsPath := fs.String("initial-hashes", "", "optional JSON file mapping '<Type> <Series>' to prior-document anchor Hash (requires --pub)")
+	allowUncertFlag := fs.Bool("allow-uncertified", false, "explicitly allow Hash='0' documents to be skipped before signed documents (requires --pub)")
 	maxBytes := fs.Int64("max-bytes", saft.DefaultMaxReadBytes, "maximum XML input size in bytes")
 	_ = fs.Parse(args)
 	if fs.NArg() != 1 {
-		return &exitError{code: 2, err: errors.New("usage: saftd check [--pub key.pem] [--initial-hashes anchors.json] [--max-bytes N] <file.xml | ->")}
+		return &exitError{code: 2, err: errors.New("usage: saftd check [--pub key.pem] [--additional-pub key.pem] [--initial-hashes anchors.json] [--allow-uncertified] [--max-bytes N] <file.xml | ->")}
 	}
 	if *maxBytes <= 0 {
 		return &exitError{code: 2, err: errors.New("--max-bytes must be positive")}
+	}
+	if *anchorsPath != "" && *pubPath == "" {
+		return &exitError{code: 2, err: errors.New("--initial-hashes requires --pub")}
+	}
+	if *allowUncertFlag && *pubPath == "" {
+		return &exitError{code: 2, err: errors.New("--allow-uncertified requires --pub")}
+	}
+	if len(addPubPaths) > 0 && *pubPath == "" {
+		return &exitError{code: 2, err: errors.New("--additional-pub requires --pub")}
 	}
 
 	var r io.Reader
@@ -217,11 +238,27 @@ func runCheck(ctx context.Context, args []string) error {
 				return &exitError{code: 2, err: fmt.Errorf("parse --initial-hashes JSON: %w", err)}
 			}
 		}
+		var addKeys []*rsa.PublicKey
+		for _, p := range addPubPaths {
+			rawAdd, err := os.ReadFile(p)
+			if err != nil {
+				return &exitError{code: 2, err: err}
+			}
+			ak, err := saft.ParseRSAPublicKey(rawAdd)
+			if err != nil {
+				return &exitError{code: 2, err: fmt.Errorf("parse --additional-pub %s: %w", p, err)}
+			}
+			addKeys = append(addKeys, ak)
+		}
 		opts := saft.VerifyHashesOptions{
 			InitialHashes:    initialHashes,
-			AllowUncertified: *allowUncertFlag || af.Header.SoftwareCertificateNumber == 0,
+			AllowUncertified: *allowUncertFlag,
+			AdditionalKeys:   addKeys,
 		}
-		hr := saft.VerifyHashesWithOptions(af, pub, opts)
+		hr := saft.VerifyHashesContext(ctx, af, pub, opts)
+		if err := ctx.Err(); err != nil {
+			return &exitError{code: 2, err: err}
+		}
 		report.Hashes = &hr
 		hashesOK = hr.Valid
 	}

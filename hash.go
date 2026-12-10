@@ -1,6 +1,7 @@
 package saft
 
 import (
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -36,7 +37,13 @@ func HashPayload(docDate, systemEntryDate, docNo, grossTotal, previousHash strin
 
 func normalizeGross2(s string) string {
 	if r := parseRat(s); r != nil {
-		return r.FloatString(2)
+		// Only normalize exact 2-decimal amounts ("123", "123.0", "123.000" -> "123.00").
+		// Amounts with sub-cent digits ("123.004") are NOT rounded so they cannot forge a "123.00" signature.
+		scaled := new(big.Rat).Mul(r, big.NewRat(100, 1))
+		if scaled.IsInt() {
+			return r.FloatString(2)
+		}
+		return strings.TrimSpace(s)
 	}
 	return s
 }
@@ -129,15 +136,19 @@ func ParseRSAPublicKey(data []byte) (*rsa.PublicKey, error) {
 	return nil, errors.New("saft: unable to parse RSA public key")
 }
 
-// VerifyHashesOptions configures chain verification across partial/monthly or multiannual SAF-T files.
+// VerifyHashesOptions configures chain verification across partial/monthly, multiannual, or integrated SAF-T files.
 type VerifyHashesOptions struct {
 	// InitialHashes supplies the starting previous Hash for a series (keyed by "<Type> <Series>",
 	// e.g. "FT A2026") when verifying a monthly slice or a multiannual series chained from the
 	// prior fiscal year (Despacho n.º 8632/2014 §2.1.5).
 	InitialHashes map[string]string
-	// AllowUncertified permits documents with Hash=="0" to be skipped (e.g. SoftwareCertificateNumber==0
-	// or recovered manual SourceBilling=="M"). Empty Hash=="" is always rejected.
+	// AllowUncertified explicitly permits documents with Hash=="0" to be skipped before the first
+	// signed document in a series. Off by default (strict): unsigned Header.SoftwareCertificateNumber==0
+	// and SourceBilling=="M" never silently bypass verification. Empty Hash=="" is always rejected.
 	AllowUncertified bool
+	// AdditionalKeys supplies optional originating-software RSA public keys for integrated documents
+	// (SourceBilling == "I") that preserve the original vendor's signature per Despacho n.º 8632/2014 §2.3.4.
+	AdditionalKeys []*rsa.PublicKey
 }
 
 // HashCheckResult reports the result of verifying the Portaria n.º 363/2010 hash chain across an AuditFile.
@@ -149,32 +160,59 @@ type HashCheckResult struct {
 }
 
 // VerifyHashes verifies Portaria n.º 363/2010 RSA-SHA1 signature chains across SalesInvoices,
-// MovementOfGoods and WorkingDocuments using strict defaults (AllowUncertified is enabled only
-// when Header.SoftwareCertificateNumber == 0).
+// MovementOfGoods and WorkingDocuments in strict mode (AllowUncertified is false).
 func VerifyHashes(af *AuditFile, pub *rsa.PublicKey) HashCheckResult {
-	allowUncert := af != nil && af.Header.SoftwareCertificateNumber == 0
-	return VerifyHashesWithOptions(af, pub, VerifyHashesOptions{AllowUncertified: allowUncert})
+	return VerifyHashesContext(context.Background(), af, pub, VerifyHashesOptions{})
 }
 
 // VerifyHashesWithOptions verifies Portaria n.º 363/2010 RSA-SHA1 signature chains grouped by
 // document series ("<Type> <Series>", split at the last '/') and ordered by numeric sequence number
 // within each series.
 func VerifyHashesWithOptions(af *AuditFile, pub *rsa.PublicKey, opts VerifyHashesOptions) HashCheckResult {
+	return VerifyHashesContext(context.Background(), af, pub, opts)
+}
+
+// VerifyHashesContext is like VerifyHashesWithOptions while honoring ctx cancellation mid-verification.
+func VerifyHashesContext(ctx context.Context, af *AuditFile, pub *rsa.PublicKey, opts VerifyHashesOptions) HashCheckResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	res := HashCheckResult{Problems: []Problem{}}
-	if af == nil || af.SourceDocuments == nil {
-		res.Valid = true
+	if af == nil {
+		res.Problems = append(res.Problems, Problem{Field: "AuditFile", Message: "audit file is nil"})
+		return res
+	}
+	if af.truncated {
+		res.Problems = append(res.Problems, Problem{Field: "AuditFile", Message: "SAF-T XML exceeded structural error limit and was not decoded; hashes not verified"})
+		return res
+	}
+	if len(af.xmlProblems) > 0 {
+		res.Problems = append(res.Problems, Problem{Field: "AuditFile", Message: "SAF-T XML has structural errors; hashes cannot be trusted"})
 		return res
 	}
 	if pub == nil {
 		res.Problems = append(res.Problems, Problem{Field: "PublicKey", Message: "RSA public key is required"})
 		return res
 	}
+	if af.SourceDocuments == nil {
+		res.Problems = append(res.Problems, Problem{Field: "SourceDocuments", Message: "no SourceDocuments present; no document hashes verified"})
+		return res
+	}
 
 	var ps Problems
+	canceled := false
 	verifyGroup := func(section string, docs []hashableDoc) {
+		if canceled {
+			return
+		}
 		bySeries := map[string][]hashableDoc{}
 		var seriesOrder []string
 		for _, d := range docs {
+			if ctx.Err() != nil {
+				canceled = true
+				ps.add("AuditFile", "hash verification canceled")
+				return
+			}
 			series, seq := splitDocSeries(d.docNo)
 			d.seq = seq
 			if _, exists := bySeries[series]; !exists {
@@ -193,22 +231,43 @@ func VerifyHashesWithOptions(af *AuditFile, pub *rsa.PublicKey, opts VerifyHashe
 			prev := opts.InitialHashes[series]
 			sawSigned := prev != ""
 			for _, d := range list {
+				if ctx.Err() != nil {
+					canceled = true
+					ps.add("AuditFile", "hash verification canceled")
+					return
+				}
+				field := safeDocField(section, d.docNo, d.idx)
 				if d.hash == "" {
-					ps.add(section+"."+d.docNo, "missing document hash")
+					ps.add(field, "missing document hash")
 					continue
 				}
 				if d.hash == "0" {
-					// Manual/recovered ("M") documents or uncertified software may carry "0" if not breaking a certified chain.
-					if (opts.AllowUncertified || d.sourceBilling == "M") && !sawSigned {
+					// Only explicit caller opt-in (AllowUncertified) may skip Hash="0", and never
+					// after a signed document or InitialHash in the same series.
+					// Per Despacho 8632/2014 §2.4.2, SourceBilling="M" documents must also be signed.
+					if opts.AllowUncertified && !sawSigned {
 						res.Skipped++
 						continue
 					}
-					ps.add(section+"."+d.docNo, "uncertified hash '0' not permitted in certified series")
+					ps.add(field, "uncertified hash '0' not permitted in certified series")
 					continue
 				}
 				res.Checked++
-				if err := VerifyDocumentHash(d.docDate, d.sysEntry, d.docNo, d.grossTotal, prev, d.hash, pub); err != nil {
-					ps.add(section+"."+d.docNo, "hash signature verification failed")
+				err := VerifyDocumentHash(d.docDate, d.sysEntry, d.docNo, d.grossTotal, prev, d.hash, pub)
+				if err != nil && d.sourceBilling == "I" {
+					for _, ak := range opts.AdditionalKeys {
+						if ak != nil && VerifyDocumentHash(d.docDate, d.sysEntry, d.docNo, d.grossTotal, prev, d.hash, ak) == nil {
+							err = nil
+							break
+						}
+					}
+				}
+				if err != nil {
+					if d.sourceBilling == "I" {
+						ps.add(field, "integrated (SourceBilling='I') document signature not verified by provided key(s)")
+					} else {
+						ps.add(field, "hash signature verification failed")
+					}
 				}
 				prev = d.hash
 				sawSigned = true
@@ -220,7 +279,7 @@ func VerifyHashesWithOptions(af *AuditFile, pub *rsa.PublicKey, opts VerifyHashe
 		docs := make([]hashableDoc, len(si.Invoices))
 		for i, inv := range si.Invoices {
 			docs[i] = hashableDoc{
-				docNo: inv.InvoiceNo, docDate: inv.InvoiceDate, sysEntry: inv.SystemEntryDate,
+				idx: i, docNo: inv.InvoiceNo, docDate: inv.InvoiceDate, sysEntry: inv.SystemEntryDate,
 				grossTotal: inv.DocumentTotals.GrossTotal, hash: inv.Hash, sourceBilling: inv.DocumentStatus.SourceBilling,
 			}
 		}
@@ -230,7 +289,7 @@ func VerifyHashesWithOptions(af *AuditFile, pub *rsa.PublicKey, opts VerifyHashe
 		docs := make([]hashableDoc, len(mg.StockMovements))
 		for i, sm := range mg.StockMovements {
 			docs[i] = hashableDoc{
-				docNo: sm.DocumentNumber, docDate: sm.MovementDate, sysEntry: sm.SystemEntryDate,
+				idx: i, docNo: sm.DocumentNumber, docDate: sm.MovementDate, sysEntry: sm.SystemEntryDate,
 				grossTotal: sm.DocumentTotals.GrossTotal, hash: sm.Hash, sourceBilling: sm.DocumentStatus.SourceBilling,
 			}
 		}
@@ -240,32 +299,61 @@ func VerifyHashesWithOptions(af *AuditFile, pub *rsa.PublicKey, opts VerifyHashe
 		docs := make([]hashableDoc, len(wd.WorkDocuments))
 		for i, doc := range wd.WorkDocuments {
 			docs[i] = hashableDoc{
-				docNo: doc.DocumentNumber, docDate: doc.WorkDate, sysEntry: doc.SystemEntryDate,
+				idx: i, docNo: doc.DocumentNumber, docDate: doc.WorkDate, sysEntry: doc.SystemEntryDate,
 				grossTotal: doc.DocumentTotals.GrossTotal, hash: doc.Hash, sourceBilling: doc.DocumentStatus.SourceBilling,
 			}
 		}
 		verifyGroup("WorkingDocuments", docs)
 	}
 
+	if !canceled && len(ps) == 0 && res.Checked == 0 && res.Skipped == 0 {
+		ps.add("SourceDocuments", "no signable documents found to verify")
+	}
+
 	if len(ps) > 0 {
 		res.Problems = ps
 	}
-	res.Valid = len(res.Problems) == 0
+	res.Valid = len(res.Problems) == 0 && !canceled
 	return res
 }
 
 type hashableDoc struct {
+	idx                                                       int
 	docNo, docDate, sysEntry, grossTotal, hash, sourceBilling string
 	seq                                                       *big.Int
 }
 
+// safeDocField builds a bounded Problem.Field path so oversized or control-char attacker
+// document identifiers are never echoed into error responses.
+func safeDocField(section, docNo string, idx int) string {
+	if len(docNo) == 0 || len(docNo) > 60 {
+		return fmt.Sprintf("%s[%d]", section, idx)
+	}
+	for i := 0; i < len(docNo); i++ {
+		if docNo[i] < 0x20 || docNo[i] == 0x7f {
+			return fmt.Sprintf("%s[%d]", section, idx)
+		}
+	}
+	return section + "." + docNo
+}
+
 // splitDocSeries splits "<Type> <Series>/<Number>" on the LAST '/' (handling doc types containing '/').
+// Sequence digit length is capped at 30 digits (XSD DocumentNumber maxLength is 60) to prevent quadratic big.Int CPU DoS.
 func splitDocSeries(docNo string) (series string, seq *big.Int) {
 	idx := strings.LastIndexByte(docNo, '/')
 	if idx < 0 {
 		return docNo, nil
 	}
-	n, ok := new(big.Int).SetString(docNo[idx+1:], 10)
+	seqStr := docNo[idx+1:]
+	if len(seqStr) == 0 || len(seqStr) > 30 {
+		return docNo[:idx], nil
+	}
+	for j := 0; j < len(seqStr); j++ {
+		if seqStr[j] < '0' || seqStr[j] > '9' {
+			return docNo[:idx], nil
+		}
+	}
+	n, ok := new(big.Int).SetString(seqStr, 10)
 	if !ok {
 		return docNo[:idx], nil
 	}

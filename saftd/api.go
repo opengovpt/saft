@@ -34,7 +34,10 @@ SAF-T files contain sensitive company ledgers, NIFs and customer records: show t
 
 // maxBody caps HTTP JSON requests at 16 MiB. Over /mcp, the MCP Streamable HTTP
 // transport enforces its own 4 MiB ceiling, and the tool handler additionally enforces maxBody.
-const maxBody = 16 << 20
+const (
+	maxBody          = 16 << 20
+	maxConcurrentOps = 4
+)
 
 // Never echo input values in validation errors (may contain NIFs or full SAF-T XML).
 func init() {
@@ -53,10 +56,24 @@ func init() {
 
 type service struct {
 	token string
+	sem   chan struct{}
 	mux   *http.ServeMux
 	api   huma.API
 	mcp   *mcp.Server
 	log   *slog.Logger
+}
+
+func (s *service) acquireSlot(ctx context.Context) (func(), error) {
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case s.sem <- struct{}{}:
+		return func() { <-s.sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, huma.Error503ServiceUnavailable("saftd is busy processing concurrent SAF-T requests; retry shortly")
+	}
 }
 
 func newService(token string, log *slog.Logger) (*service, http.Handler) {
@@ -71,6 +88,7 @@ func newService(token string, log *slog.Logger) (*service, http.Handler) {
 
 	s := &service{
 		token: token,
+		sem:   make(chan struct{}, maxConcurrentOps),
 		mux:   mux,
 		api:   api,
 		mcp: mcp.NewServer(&mcp.Implementation{Name: "saftd", Version: version()},

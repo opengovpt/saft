@@ -10,6 +10,7 @@ package saft
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -106,33 +107,70 @@ func Read(r io.Reader) (*AuditFile, error) {
 
 // ReadLimit parses a SAF-T (PT) 1.04_01 XML document capped at maxBytes.
 func ReadLimit(r io.Reader, maxBytes int64) (*AuditFile, error) {
+	return ReadLimitContext(context.Background(), r, maxBytes)
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// ReadLimitContext parses a SAF-T (PT) 1.04_01 XML document capped at maxBytes while honoring ctx cancellation.
+func ReadLimitContext(ctx context.Context, r io.Reader, maxBytes int64) (*AuditFile, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxReadBytes
 	}
-	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(ctxReader{ctx: ctx, r: r}, maxBytes+1))
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("saft: read XML: %w", err)
 	}
 	if int64(len(raw)) > maxBytes {
 		return nil, fmt.Errorf("%w (%d bytes)", ErrTooLarge, maxBytes)
 	}
 
-	// Pass 1: streaming structural check (O(depth) memory) catches wrong namespace, unknown/out-of-order
-	// elements, missing required zero-value elements, empty leaves, DOCTYPE, and trailing junk.
-	xmlProbs, err := validateXMLStructure(raw)
+	// Pass 1: streaming structural check (O(depth) memory) catches wrong namespace, attributes,
+	// unknown/out-of-order elements, missing required zero-value elements, empty leaves,
+	// element-only text, DOCTYPE, and trailing junk while honoring ctx cancellation.
+	xmlProbs, err := validateXMLStructureContext(ctx, raw)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("%w: %v", ErrMalformedXML, err)
 	}
 	// If the document is already saturated with structural errors (>MaxProblems), avoid
-	// allocating millions of broken Go structs during xml.Decode (OOM protection).
+	// allocating millions of broken Go structs during xml.Decode (OOM protection), and mark
+	// truncated so VerifyHashes and Summarize fail closed.
 	if len(xmlProbs) > MaxProblems {
-		return &AuditFile{xmlProblems: xmlProbs}, nil
+		return &AuditFile{xmlProblems: xmlProbs, truncated: true}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
-	dec := xml.NewDecoder(bytes.NewReader(raw))
+	dec := xml.NewDecoder(ctxReader{ctx: ctx, r: bytes.NewReader(raw)})
 	dec.CharsetReader = charsetReader
 	var af AuditFile
 	if err := dec.Decode(&af); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		// Sanitize decode error so sensitive XML values are not echoed back.
 		return nil, fmt.Errorf("%w: invalid element value or structure", ErrMalformedXML)
 	}

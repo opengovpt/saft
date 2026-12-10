@@ -65,6 +65,10 @@ func Summarize(af *AuditFile) Summary {
 	if af == nil {
 		return s
 	}
+	if af.truncated {
+		s.ReconciliationIssues = []Problem{{Field: "AuditFile", Message: "SAF-T XML exceeded structural error limit; summary is incomplete"}}
+		return s
+	}
 	s.TaxRegistrationNumber = af.Header.TaxRegistrationNumber
 	s.CompanyName = af.Header.CompanyName
 	s.TaxAccountingBasis = af.Header.TaxAccountingBasis
@@ -79,6 +83,9 @@ func Summarize(af *AuditFile) Summary {
 	}
 
 	var issues Problems
+	if len(af.xmlProblems) > 0 {
+		issues.add("AuditFile", "SAF-T XML has structural errors; summary may be incomplete")
+	}
 
 	// Reconcile GeneralLedgerEntries header totals against journal transactions.
 	if gl := af.GeneralLedgerEntries; gl != nil {
@@ -86,7 +93,7 @@ func Summarize(af *AuditFile) Summary {
 		compDebit, compCredit := new(big.Rat), new(big.Rat)
 		for _, j := range gl.Journals {
 			txCount += len(j.Transactions)
-			for _, tx := range j.Transactions {
+			for i, tx := range j.Transactions {
 				txD, txC := new(big.Rat), new(big.Rat)
 				for _, dl := range tx.Lines.DebitLines {
 					addRat(txD, dl.DebitAmount)
@@ -97,7 +104,7 @@ func Summarize(af *AuditFile) Summary {
 				compDebit.Add(compDebit, txD)
 				compCredit.Add(compCredit, txC)
 				if txD.Cmp(txC) != 0 {
-					issues.add("GeneralLedgerEntries.Transaction."+tx.TransactionID,
+					issues.add(safeDocField("GeneralLedgerEntries.Transaction", tx.TransactionID, i),
 						fmt.Sprintf("unbalanced journal entry: debit %s != credit %s", formatRatExact(txD), formatRatExact(txC)))
 				}
 			}
@@ -120,7 +127,7 @@ func Summarize(af *AuditFile) Summary {
 	type vatKey struct{ region, taxType, taxCode, rate string }
 	type vatAcc struct{ debit, credit *big.Rat }
 	vatMap := map[vatKey]*vatAcc{}
-	addVAT := func(t Tax, debitStr, creditStr, taxBaseStr string) {
+	addVAT := func(t Tax, debitStr, creditStr, taxBaseStr, qtyStr string) {
 		rate := normalizeRateKey(t)
 		k := vatKey{t.TaxCountryRegion, t.TaxType, t.TaxCode, rate}
 		acc := vatMap[k]
@@ -130,13 +137,13 @@ func Summarize(af *AuditFile) Summary {
 		}
 		d := parseRat(debitStr)
 		c := parseRat(creditStr)
-		tb := parseRat(taxBaseStr)
+		tb := lineTaxBaseTotal(taxBaseStr, qtyStr)
 		if d != nil && d.Sign() > 0 {
 			acc.debit.Add(acc.debit, d)
 		} else if c != nil && c.Sign() > 0 {
 			acc.credit.Add(acc.credit, c)
 		} else if tb != nil && tb.Sign() > 0 {
-			// Lines carrying only TaxBase (unitPrice=0, debit/credit=0) still contribute taxable base.
+			// Lines carrying only TaxBase (unitPrice=0, debit/credit=0) contribute Quantity * TaxBase (Portaria 302/2016 4.1.4.19.8).
 			if debitStr != "" {
 				acc.debit.Add(acc.debit, tb)
 			} else {
@@ -157,7 +164,7 @@ func Summarize(af *AuditFile) Summary {
 		compDebit, compCredit := new(big.Rat), new(big.Rat)
 		totNet, totTax, totGross := new(big.Rat), new(big.Rat), new(big.Rat)
 
-		for _, inv := range si.Invoices {
+		for i, inv := range si.Invoices {
 			rep.ByType[inv.InvoiceType]++
 			st := inv.DocumentStatus.InvoiceStatus
 			rep.ByStatus[st]++
@@ -166,14 +173,19 @@ func Summarize(af *AuditFile) Summary {
 				continue
 			}
 			invDebit, invCredit := new(big.Rat), new(big.Rat)
+			lineTaxDebit, lineTaxCredit := new(big.Rat), new(big.Rat)
 			for _, l := range inv.Lines {
 				addRat(invDebit, l.DebitAmount)
 				addRat(invCredit, l.CreditAmount)
-				addVAT(l.Tax, l.DebitAmount, l.CreditAmount, l.TaxBase)
+				addVAT(l.Tax, l.DebitAmount, l.CreditAmount, l.TaxBase, l.Quantity)
+				addLineTax(lineTaxDebit, lineTaxCredit, l.Tax, l.DebitAmount, l.CreditAmount, l.TaxBase, l.Quantity)
 			}
 			compDebit.Add(compDebit, invDebit)
 			compCredit.Add(compCredit, invCredit)
-			checkDocumentTotals(&issues, "SourceDocuments.SalesInvoices."+inv.InvoiceNo, inv.DocumentTotals.NetTotal, inv.DocumentTotals.TaxPayable, inv.DocumentTotals.GrossTotal)
+			hasSettlement := hasNonZeroSettlement(inv.DocumentTotals.Settlements)
+			checkDocumentTotalsWithLines(&issues, safeDocField("SourceDocuments.SalesInvoices", inv.InvoiceNo, i),
+				inv.DocumentTotals.NetTotal, inv.DocumentTotals.TaxPayable, inv.DocumentTotals.GrossTotal,
+				invDebit, invCredit, lineTaxDebit, lineTaxCredit, len(inv.Lines), !hasSettlement, !hasSettlement)
 
 			// Credit-note / debit-dominant invoices reduce net economic revenue/VAT.
 			if invDebit.Cmp(invCredit) > 0 {
@@ -199,7 +211,7 @@ func Summarize(af *AuditFile) Summary {
 		s.MovementOfGoods = len(mg.StockMovements)
 		totalLines := 0
 		qty := new(big.Rat)
-		for _, sm := range mg.StockMovements {
+		for i, sm := range mg.StockMovements {
 			// Portaria n.º 302/2016 field 4.2.1: NumberOfMovementLines INCLUDES all lines (even status 'A').
 			totalLines += len(sm.Lines)
 			// Field 4.2.2: TotalQuantityIssued excludes ONLY status 'A' (includes 'F', 'N', 'T', 'R').
@@ -209,7 +221,7 @@ func Summarize(af *AuditFile) Summary {
 			for _, l := range sm.Lines {
 				addRat(qty, l.Quantity)
 			}
-			checkDocumentTotals(&issues, "SourceDocuments.MovementOfGoods."+sm.DocumentNumber, sm.DocumentTotals.NetTotal, sm.DocumentTotals.TaxPayable, sm.DocumentTotals.GrossTotal)
+			checkDocumentTotals(&issues, safeDocField("SourceDocuments.MovementOfGoods", sm.DocumentNumber, i), sm.DocumentTotals.NetTotal, sm.DocumentTotals.TaxPayable, sm.DocumentTotals.GrossTotal)
 		}
 		if mg.NumberOfMovementLines != totalLines {
 			issues.add("SourceDocuments.MovementOfGoods.NumberOfMovementLines",
@@ -229,7 +241,7 @@ func Summarize(af *AuditFile) Summary {
 		}
 		compDebit, compCredit := new(big.Rat), new(big.Rat)
 		totNet, totTax, totGross := new(big.Rat), new(big.Rat), new(big.Rat)
-		for _, doc := range wd.WorkDocuments {
+		for i, doc := range wd.WorkDocuments {
 			rep.ByType[doc.WorkType]++
 			st := doc.DocumentStatus.WorkStatus
 			rep.ByStatus[st]++
@@ -238,13 +250,22 @@ func Summarize(af *AuditFile) Summary {
 				continue
 			}
 			docDebit, docCredit := new(big.Rat), new(big.Rat)
+			lineTaxDebit, lineTaxCredit := new(big.Rat), new(big.Rat)
+			allHaveTax := true
 			for _, l := range doc.Lines {
 				addRat(docDebit, l.DebitAmount)
 				addRat(docCredit, l.CreditAmount)
+				if l.Tax != nil {
+					addLineTax(lineTaxDebit, lineTaxCredit, *l.Tax, l.DebitAmount, l.CreditAmount, l.TaxBase, l.Quantity)
+				} else {
+					allHaveTax = false
+				}
 			}
 			compDebit.Add(compDebit, docDebit)
 			compCredit.Add(compCredit, docCredit)
-			checkDocumentTotals(&issues, "SourceDocuments.WorkingDocuments."+doc.DocumentNumber, doc.DocumentTotals.NetTotal, doc.DocumentTotals.TaxPayable, doc.DocumentTotals.GrossTotal)
+			checkDocumentTotalsWithLines(&issues, safeDocField("SourceDocuments.WorkingDocuments", doc.DocumentNumber, i),
+				doc.DocumentTotals.NetTotal, doc.DocumentTotals.TaxPayable, doc.DocumentTotals.GrossTotal,
+				docDebit, docCredit, lineTaxDebit, lineTaxCredit, len(doc.Lines), true, allHaveTax)
 			if docDebit.Cmp(docCredit) > 0 {
 				subRat(totNet, doc.DocumentTotals.NetTotal)
 				subRat(totTax, doc.DocumentTotals.TaxPayable)
@@ -275,7 +296,7 @@ func Summarize(af *AuditFile) Summary {
 		}
 		compDebit, compCredit := new(big.Rat), new(big.Rat)
 		totNet, totTax, totGross := new(big.Rat), new(big.Rat), new(big.Rat)
-		for _, pay := range py.Payments {
+		for i, pay := range py.Payments {
 			rep.ByType[pay.PaymentType]++
 			st := pay.DocumentStatus.PaymentStatus
 			rep.ByStatus[st]++
@@ -284,13 +305,23 @@ func Summarize(af *AuditFile) Summary {
 				continue
 			}
 			payDebit, payCredit := new(big.Rat), new(big.Rat)
+			lineTaxDebit, lineTaxCredit := new(big.Rat), new(big.Rat)
+			allHaveTax := true
 			for _, l := range pay.Lines {
 				addRat(payDebit, l.DebitAmount)
 				addRat(payCredit, l.CreditAmount)
+				if l.Tax != nil {
+					addLineTax(lineTaxDebit, lineTaxCredit, *l.Tax, l.DebitAmount, l.CreditAmount, "", "")
+				} else {
+					allHaveTax = false
+				}
 			}
 			compDebit.Add(compDebit, payDebit)
 			compCredit.Add(compCredit, payCredit)
-			checkDocumentTotals(&issues, "SourceDocuments.Payments."+pay.PaymentRefNo, pay.DocumentTotals.NetTotal, pay.DocumentTotals.TaxPayable, pay.DocumentTotals.GrossTotal)
+			hasSettlement := pay.DocumentTotals.Settlement != nil && parseRat(pay.DocumentTotals.Settlement.SettlementAmount) != nil && parseRat(pay.DocumentTotals.Settlement.SettlementAmount).Sign() > 0
+			checkDocumentTotalsWithLines(&issues, safeDocField("SourceDocuments.Payments", pay.PaymentRefNo, i),
+				pay.DocumentTotals.NetTotal, pay.DocumentTotals.TaxPayable, pay.DocumentTotals.GrossTotal,
+				payDebit, payCredit, lineTaxDebit, lineTaxCredit, len(pay.Lines), !hasSettlement, !hasSettlement && allHaveTax)
 			if payDebit.Cmp(payCredit) > 0 {
 				subRat(totNet, pay.DocumentTotals.NetTotal)
 				subRat(totTax, pay.DocumentTotals.TaxPayable)
@@ -377,6 +408,89 @@ func checkDocumentTotals(issues *Problems, prefix, netStr, taxStr, grossStr stri
 		issues.add(prefix+".DocumentTotals",
 			fmt.Sprintf("NetTotal (%s) + TaxPayable (%s) = %s != GrossTotal (%s)",
 				formatRatExact(net), formatRatExact(tax), formatRatExact(sum), formatRatExact(gross)))
+	}
+}
+
+func hasNonZeroSettlement(list []Settlement) bool {
+	for _, st := range list {
+		if r := parseRat(st.SettlementAmount); r != nil && r.Sign() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func lineTaxBaseTotal(taxBaseStr, qtyStr string) *big.Rat {
+	tb := parseRat(taxBaseStr)
+	if tb == nil || tb.Sign() <= 0 {
+		return nil
+	}
+	// Portaria n.º 302/2016 field 4.1.4.19.8 defines TaxBase as unit taxable value ("valor tributável unitário").
+	if q := parseRat(qtyStr); q != nil && q.Sign() > 0 {
+		return new(big.Rat).Mul(tb, q)
+	}
+	return tb
+}
+
+func addLineTax(debitTax, creditTax *big.Rat, t Tax, debitStr, creditStr, taxBaseStr, qtyStr string) {
+	var amt *big.Rat
+	isDebit := false
+	if d := parseRat(debitStr); d != nil && d.Sign() > 0 {
+		amt, isDebit = d, true
+	} else if c := parseRat(creditStr); c != nil && c.Sign() > 0 {
+		amt = c
+	} else if tb := lineTaxBaseTotal(taxBaseStr, qtyStr); tb != nil {
+		amt = tb
+		if debitStr != "" {
+			isDebit = true
+		}
+	}
+	var taxVal *big.Rat
+	if t.TaxAmount != "" {
+		taxVal = parseRat(t.TaxAmount)
+	} else if t.TaxPercentage != "" && amt != nil {
+		if pct := parseRat(t.TaxPercentage); pct != nil {
+			taxVal = new(big.Rat).Mul(amt, pct)
+			taxVal.Quo(taxVal, big.NewRat(100, 1))
+		}
+	}
+	if taxVal == nil {
+		return
+	}
+	if isDebit {
+		debitTax.Add(debitTax, taxVal)
+	} else {
+		creditTax.Add(creditTax, taxVal)
+	}
+}
+
+func checkDocumentTotalsWithLines(issues *Problems, prefix, netStr, taxStr, grossStr string, lineDebit, lineCredit, taxDebit, taxCredit *big.Rat, numLines int, checkNet, checkTax bool) {
+	checkDocumentTotals(issues, prefix, netStr, taxStr, grossStr)
+	net, tax := parseRat(netStr), parseRat(taxStr)
+	if numLines <= 0 {
+		return
+	}
+	// Rounding tolerance: up to 0.01 per line (minimum 0.01).
+	tol := big.NewRat(int64(numLines), 100)
+	if checkNet && net != nil {
+		lineNet := new(big.Rat).Sub(lineCredit, lineDebit)
+		lineNet.Abs(lineNet)
+		diff := new(big.Rat).Sub(net, lineNet)
+		diff.Abs(diff)
+		if diff.Cmp(tol) > 0 {
+			issues.add(prefix+".DocumentTotals.NetTotal",
+				fmt.Sprintf("declared %s != line sum %s", formatRatExact(net), formatRatExact(lineNet)))
+		}
+	}
+	if checkTax && tax != nil {
+		lineTax := new(big.Rat).Sub(taxCredit, taxDebit)
+		lineTax.Abs(lineTax)
+		diff := new(big.Rat).Sub(tax, lineTax)
+		diff.Abs(diff)
+		if diff.Cmp(tol) > 0 {
+			issues.add(prefix+".DocumentTotals.TaxPayable",
+				fmt.Sprintf("declared %s != computed line tax %s", formatRatExact(tax), formatRatExact(lineTax)))
+		}
 	}
 }
 

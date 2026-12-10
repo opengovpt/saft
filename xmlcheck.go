@@ -2,6 +2,7 @@ package saft
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -14,8 +15,6 @@ const (
 	MaxProblems = 1000
 	// maxXMLDepth caps XML nesting depth during structural validation.
 	maxXMLDepth = 32
-	// maxXMLElements caps total XML elements processed in one SAF-T file (DoS protection).
-	maxXMLElements = 5_000_000
 )
 
 type childRule struct {
@@ -507,33 +506,71 @@ type xmlFrame struct {
 	unknown  bool
 }
 
-// validateXMLStructure checks namespace, element ordering, minOccurs/maxOccurs,
-// non-empty leaf values, depth/element caps, and trailing tokens after </AuditFile>.
-// Fatal syntax/resource errors return a non-nil error; schema structural mismatches are
-// returned as Problems (capped at MaxProblems).
-func validateXMLStructure(raw []byte) (Problems, error) {
-	dec := xml.NewDecoder(bytes.NewReader(raw))
+func isZeroIntText(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	if s[0] == '+' || s[0] == '-' {
+		s = s[1:]
+	}
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+const xsiNamespace = "http://www.w3.org/2001/XMLSchema-instance"
+
+func checkDisallowedAttrs(ps *Problems, path string, attrs []xml.Attr) {
+	for _, a := range attrs {
+		if (a.Name.Space == "" && a.Name.Local == "xmlns") || a.Name.Space == "xmlns" {
+			continue
+		}
+		if a.Name.Space == xsiNamespace && (a.Name.Local == "schemaLocation" || a.Name.Local == "noNamespaceSchemaLocation") {
+			continue
+		}
+		ps.add(path, "unexpected XML attribute")
+		return
+	}
+}
+
+// validateXMLStructureContext checks namespace, disallowed attributes, element ordering,
+// minOccurs/maxOccurs, non-empty leaf values, element-only text, nesting depth, DOCTYPE,
+// and trailing tokens after </AuditFile>, while honoring ctx cancellation.
+func validateXMLStructureContext(ctx context.Context, raw []byte) (Problems, error) {
+	dec := xml.NewDecoder(ctxReader{ctx: ctx, r: bytes.NewReader(raw)})
 	dec.CharsetReader = charsetReader
 
 	var ps Problems
 	var stack []xmlFrame
 	var sawRoot, closedRoot bool
-	elemCount := 0
+	tokCount := 0
 
 	for {
+		tokCount++
+		if tokCount&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		tok, err := dec.Token()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
+			if strings.Contains(err.Error(), "unsupported XML charset") || strings.Contains(err.Error(), "unsupported charset") {
+				return nil, errors.New("unsupported XML character encoding")
+			}
 			return nil, errors.New("malformed XML syntax")
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			elemCount++
-			if elemCount > maxXMLElements {
-				return nil, fmt.Errorf("XML exceeded maximum element limit (%d)", maxXMLElements)
-			}
 			if closedRoot {
 				ps.add("AuditFile", "unexpected element after closing </AuditFile>")
 				return ps, nil
@@ -547,6 +584,7 @@ func validateXMLStructure(raw []byte) (Problems, error) {
 				if t.Name.Space != Namespace {
 					ps.add("AuditFile", "root namespace must be "+Namespace)
 				}
+				checkDisallowedAttrs(&ps, "AuditFile", t.Attr)
 				g := saftGrammar["AuditFile"]
 				stack = append(stack, xmlFrame{
 					path:    "AuditFile",
@@ -563,16 +601,17 @@ func validateXMLStructure(raw []byte) (Problems, error) {
 			parent := &stack[len(stack)-1]
 			parent.hasChild = true
 
-			if parent.unknown || parent.leafRule != nil {
-				if parent.leafRule != nil {
-					ps.add(parent.path, "unexpected child element inside leaf element")
+			// Skip unknown subtrees or children of leaf elements in O(n) streaming time without
+			// building quadratic path strings or echoing attacker element names.
+			if parent.leafRule != nil {
+				ps.add(parent.path, "unexpected child element inside leaf element")
+				if err := dec.Skip(); err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					return nil, errors.New("malformed XML syntax")
 				}
-				stack = append(stack, xmlFrame{path: parent.path + "." + t.Name.Local, unknown: true})
 				continue
-			}
-
-			if t.Name.Space != Namespace {
-				ps.add(parent.path+"."+t.Name.Local, "element must be in namespace "+Namespace)
 			}
 
 			// Find matching child rule.
@@ -584,16 +623,25 @@ func validateXMLStructure(raw []byte) (Problems, error) {
 				}
 			}
 			if idx < 0 {
-				ps.add(parent.path+"."+t.Name.Local, "unknown element")
-				stack = append(stack, xmlFrame{path: parent.path + "." + t.Name.Local, unknown: true})
+				ps.add(parent.path, "unknown child element")
+				if err := dec.Skip(); err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					return nil, errors.New("malformed XML syntax")
+				}
 				continue
+			}
+
+			if t.Name.Space != Namespace {
+				ps.add(parent.path+"."+t.Name.Local, "element must be in namespace "+Namespace)
 			}
 
 			rule := &parent.grammar.children[idx]
 			if !parent.grammar.unordered && idx < parent.lastIdx {
-				// ShippingPoint allows interleaved WarehouseID/LocationID pairs per XSD line 933.
+				// ShippingPoint allows interleaved WarehouseID/LocationID pairs ONLY before Address (index 4) per XSD line 933.
 				isShip := strings.HasSuffix(parent.path, ".ShipTo") || strings.HasSuffix(parent.path, ".ShipFrom")
-				if !(isShip && (rule.name == "WarehouseID" || rule.name == "LocationID")) {
+				if !(isShip && (rule.name == "WarehouseID" || rule.name == "LocationID") && parent.lastIdx <= 3) {
 					ps.add(parent.path+"."+t.Name.Local, "element out of XSD sequence order")
 				}
 			}
@@ -609,6 +657,7 @@ func validateXMLStructure(raw []byte) (Problems, error) {
 			if rule.max == 0 {
 				childPath = fmt.Sprintf("%s.%s[%d]", parent.path, t.Name.Local, parent.counts[idx]-1)
 			}
+			checkDisallowedAttrs(&ps, childPath, t.Attr)
 			if rule.typ != "" {
 				g := saftGrammar[rule.typ]
 				stack = append(stack, xmlFrame{
@@ -626,15 +675,20 @@ func validateXMLStructure(raw []byte) (Problems, error) {
 
 		case xml.CharData:
 			if closedRoot {
-				if strings.TrimSpace(string(t)) != "" {
+				if len(bytes.TrimSpace(t)) != 0 {
 					ps.add("AuditFile", "unexpected trailing content after closing </AuditFile>")
 					return ps, nil
 				}
 				continue
 			}
-			if len(stack) > 0 && stack[len(stack)-1].leafRule != nil {
-				if stack[len(stack)-1].textBuf.Len() < 1024 {
-					stack[len(stack)-1].textBuf.Write(t)
+			if len(stack) > 0 {
+				top := &stack[len(stack)-1]
+				if top.leafRule != nil {
+					if top.textBuf.Len() < 1024 {
+						top.textBuf.Write(t)
+					}
+				} else if len(bytes.TrimSpace(t)) != 0 {
+					ps.add(top.path, "unexpected character data inside element-only container")
 				}
 			}
 
@@ -648,10 +702,10 @@ func validateXMLStructure(raw []byte) (Problems, error) {
 				if f.leafRule.nonEmpty && val == "" {
 					ps.add(f.path, "empty element is not allowed")
 				}
-				if f.leafRule.nonZero && strings.TrimSpace(val) == "0" {
+				if f.leafRule.nonZero && isZeroIntText(val) {
 					ps.add(f.path, "value 0 is not allowed")
 				}
-			} else if !f.unknown && f.leafRule == nil {
+			} else if f.leafRule == nil {
 				// Verify all required children were present and choice exclusivity.
 				choiceCounts := map[int]int{}
 				for i, rule := range f.grammar.children {

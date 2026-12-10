@@ -18,6 +18,33 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: ${{ matrix.module }}/go.mod
+          cache-dependency-path: saftd/go.sum
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race ./...
+
+  xsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install xmllint and Python xmlschema (XSD 1.1)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libxml2-utils python3-pip
+          python3 -m pip install --break-system-packages xmlschema==4.3.2
+      - name: Fetch official AT SAF-T (PT) 1.04_01 XSD and verify SHA-256
+        run: |
+          curl -fsSL --retry 3 --retry-delay 5 \
+            https://info.portaldasfinancas.gov.pt/apps/saft-pt04/SAFTPT1.04_01.xsd \
+            -o /tmp/saftpt1.04_01.xsd
+          echo "292c0ab4611e3f5a0cdf2abb4e62d9bd41254dc2e76a1fae4d35a8b132d79350  /tmp/saftpt1.04_01.xsd" | sha256sum -c -
+      - name: Run XSD 1.0 (xmllint) and XSD 1.1 (xmlschema) differential conformance tests
+        env:
+          GOWORK: off
+          SAFT_XSD: /tmp/saftpt1.04_01.xsd
+          SAFT_XSD11: "1"
+        run: go test -v -run TestTheSchema .

@@ -91,8 +91,9 @@ func ValidCurrency(s string) bool {
 	return validCurrencies[s]
 }
 
-// ValidDate reports whether s is a valid xsd:date (YYYY-MM-DD, with optional timezone suffix).
+// ValidDate reports whether s is a valid xsd:date (YYYY-MM-DD, with optional timezone suffix and XML whitespace collapse).
 func ValidDate(s string) bool {
+	s = strings.TrimSpace(s)
 	if !reDateISO.MatchString(s) {
 		return false
 	}
@@ -108,8 +109,10 @@ func ValidDate(s string) bool {
 }
 
 // ValidDateTime reports whether s is a valid strict xsd:dateTime
-// (YYYY-MM-DDTHH:MM:SS[.frac][Z|±HH:MM], or 24:00:00). Rejects single-digit hours and comma fractions.
+// (YYYY-MM-DDTHH:MM:SS[.frac][Z|±HH:MM], or 24:00:00, with optional XML whitespace collapse).
+// Rejects single-digit hours and comma fractions.
 func ValidDateTime(s string) bool {
+	s = strings.TrimSpace(s)
 	m := reDTISO.FindStringSubmatch(s)
 	if m == nil {
 		return false

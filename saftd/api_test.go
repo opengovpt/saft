@@ -12,8 +12,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -330,6 +333,129 @@ func TestRunCheckExitCodesAndCancel(t *testing.T) {
 	cancel()
 	if err := runCheck(ctx, []string{"-"}); !isExitCode(err, 2) {
 		t.Fatalf("expected exit code 2 on canceled ctx, got %v", err)
+	}
+
+	// Hash-related CLI flags without --pub -> exit code 2.
+	for _, args := range [][]string{
+		{"--initial-hashes", "/nonexistent.json", "/nonexistent.xml"},
+		{"--allow-uncertified", "/nonexistent.xml"},
+		{"--additional-pub", "/nonexistent.pem", "/nonexistent.xml"},
+	} {
+		if err := runCheck(context.Background(), args); !isExitCode(err, 2) {
+			t.Fatalf("runCheck(%v) should exit 2 without --pub, got %v", args, err)
+		}
+	}
+}
+
+func TestRound2DaemonHardening(t *testing.T) {
+	priv1, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv2, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubPEM := func(pub *rsa.PublicKey) string {
+		der, err := x509.MarshalPKIXPublicKey(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	}
+	pub1PEM := pubPEM(&priv1.PublicKey)
+	pub2PEM := pubPEM(&priv2.PublicKey)
+
+	svc, h := newService(testToken, slog.New(slog.DiscardHandler))
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	_, xmlStr := sampleBillingSAFT(t, priv1)
+
+	// 1. Forged SourceBilling="M" + Hash="0" must fail HTTP verify-hashes.
+	forgeM := strings.Replace(xmlStr, "<SourceBilling>P</SourceBilling>", "<SourceBilling>M</SourceBilling>", 1)
+	i, j := strings.Index(forgeM, "<Hash>"), strings.Index(forgeM, "</Hash>")
+	forgeM = forgeM[:i] + "<Hash>0" + forgeM[j:]
+	resp, raw := doJSON(t, http.MethodPost, srv.URL+"/v1/saft/verify-hashes", testToken, map[string]any{
+		"xml": forgeM, "publicKeyPEM": pub1PEM,
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"valid":false`) {
+		t.Fatalf("forgeM should fail verify-hashes: %d %s", resp.StatusCode, raw)
+	}
+
+	// 2. SoftwareCertificateNumber=0 + Hash="0" fails by default (strict).
+	forgeCert0 := strings.Replace(xmlStr, "<SoftwareCertificateNumber>1234</SoftwareCertificateNumber>", "<SoftwareCertificateNumber>0</SoftwareCertificateNumber>", 1)
+	i, j = strings.Index(forgeCert0, "<Hash>"), strings.Index(forgeCert0, "</Hash>")
+	forgeCert0 = forgeCert0[:i] + "<Hash>0" + forgeCert0[j:]
+	resp, raw = doJSON(t, http.MethodPost, srv.URL+"/v1/saft/verify-hashes", testToken, map[string]any{
+		"xml": forgeCert0, "publicKeyPEM": pub1PEM,
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"valid":false`) {
+		t.Fatalf("cert=0 Hash=0 should fail strict verify-hashes: %d %s", resp.StatusCode, raw)
+	}
+
+	// 3. Saturated / renamed XML fails verify-hashes (never valid:true, checked:0) and warns in summarize.
+	renamed := strings.Replace(strings.Replace(xmlStr, "<SourceDocuments>", "<SourceDocumentsX>", 1), "</SourceDocuments>", "</SourceDocumentsX>", 1)
+	resp, raw = doJSON(t, http.MethodPost, srv.URL+"/v1/saft/verify-hashes", testToken, map[string]any{
+		"xml": renamed, "publicKeyPEM": pub1PEM,
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"valid":false`) {
+		t.Fatalf("renamed SourceDocumentsX should fail verify-hashes: %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = doJSON(t, http.MethodPost, srv.URL+"/v1/saft/summarize", testToken, map[string]any{"xml": renamed})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), "structural errors") {
+		t.Fatalf("renamed SourceDocumentsX should report structural error in summarize: %d %s", resp.StatusCode, raw)
+	}
+
+	// 4. Integrated SourceBilling="I" signed by priv2 verifies with additionalPublicKeysPEM (HTTP) and --additional-pub (CLI).
+	afI, _ := sampleBillingSAFT(t, priv2)
+	afI.SourceDocuments.SalesInvoices.Invoices[0].DocumentStatus.SourceBilling = "I"
+	afI.SourceDocuments.SalesInvoices.Invoices[0].HashControl = "9999.1"
+	var bufI bytes.Buffer
+	if err := saft.Write(&bufI, &afI); err != nil {
+		t.Fatal(err)
+	}
+	resp, raw = doJSON(t, http.MethodPost, srv.URL+"/v1/saft/verify-hashes", testToken, map[string]any{
+		"xml": bufI.String(), "publicKeyPEM": pub1PEM, "additionalPublicKeysPEM": []string{pub2PEM},
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"valid":true`) {
+		t.Fatalf("SourceBilling=I with additionalPublicKeysPEM failed: %d %s", resp.StatusCode, raw)
+	}
+
+	tmpDir := t.TempDir()
+	xmlPath := filepath.Join(tmpDir, "integrated.xml")
+	pub1Path := filepath.Join(tmpDir, "pub1.pem")
+	pub2Path := filepath.Join(tmpDir, "pub2.pem")
+	_ = os.WriteFile(xmlPath, bufI.Bytes(), 0o600)
+	_ = os.WriteFile(pub1Path, []byte(pub1PEM), 0o600)
+	_ = os.WriteFile(pub2Path, []byte(pub2PEM), 0o600)
+	if err := runCheck(context.Background(), []string{"--pub", pub1Path, "--additional-pub", pub2Path, xmlPath}); err != nil {
+		t.Fatalf("CLI --additional-pub failed on valid SourceBilling=I doc: %v", err)
+	}
+
+	// 5. Oversized InvoiceNo in verify-hashes produces bounded response (never echoes 256 KiB).
+	bigNo := "FT A/" + strings.Repeat("9", 256*1024)
+	bigXML := strings.Replace(xmlStr, "<InvoiceNo>FT A2026/1</InvoiceNo>", "<InvoiceNo>"+bigNo+"</InvoiceNo>", 1)
+	resp, raw = doJSON(t, http.MethodPost, srv.URL+"/v1/saft/verify-hashes", testToken, map[string]any{
+		"xml": bigXML, "publicKeyPEM": pub1PEM,
+	})
+	if resp.StatusCode != http.StatusOK || len(raw) > 4096 {
+		t.Fatalf("oversized InvoiceNo response too big or bad status: status=%d len=%d", resp.StatusCode, len(raw))
+	}
+
+	// 6. Concurrency semaphore bounds in-flight SAF-T work.
+	for k := 0; k < maxConcurrentOps; k++ {
+		svc.sem <- struct{}{}
+	}
+	defer func() {
+		for k := 0; k < maxConcurrentOps; k++ {
+			<-svc.sem
+		}
+	}()
+	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := svc.acquireSlot(shortCtx); err == nil {
+		t.Fatal("acquireSlot unexpectedly succeeded while all concurrency slots were occupied")
 	}
 }
 

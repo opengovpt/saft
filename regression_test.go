@@ -753,4 +753,21 @@ func TestRound3Hardening(t *testing.T) {
 	if err := afPad.Check(); err != nil {
 		t.Fatalf("Check padded header dates: %v", err)
 	}
+
+	// R4 nit: NBSP-padded TaxonomyCode=0 on GR account must be rejected (matches libxml2 & XSD 1.1).
+	nbspTax := strings.Replace(xmlStr, "<GroupingCategory>GR</GroupingCategory>", "<GroupingCategory>GR</GroupingCategory><TaxonomyCode>&#160;0&#160;</TaxonomyCode>", 1)
+	afNBSPTax, err := saft.Read(strings.NewReader(nbspTax))
+	if err == nil && afNBSPTax.Check() == nil {
+		t.Fatal("NBSP-padded TaxonomyCode=0 on GR account was unexpectedly accepted")
+	}
+
+	// Settlement discount lowers NetTotal, never inflates NetTotal above line sum.
+	afInflated := sampleIntegratedAuditFile(t, nil)
+	afInflated.SourceDocuments.SalesInvoices.Invoices[0].DocumentTotals = saft.InvoiceTotals{
+		NetTotal: "110.00", TaxPayable: "23.00", GrossTotal: "133.00",
+		Settlements: []saft.Settlement{{SettlementAmount: "10.00"}},
+	}
+	if sum := saft.Summarize(afInflated); len(sum.ReconciliationIssues) == 0 {
+		t.Fatal("settlement allowance unexpectedly allowed NetTotal above line sum")
+	}
 }

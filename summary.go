@@ -499,18 +499,19 @@ func checkDocumentTotalsWithLines(issues *Problems, prefix, netStr, taxStr, gros
 	if numLines <= 0 {
 		return
 	}
-	// Rounding tolerance: up to 0.01 per line, plus any declared header settlement discount
-	// (so a tiny 0.01 settlement can never mask an arbitrary NetTotal/TaxPayable discrepancy).
+	// Rounding tolerance: up to 0.01 per line; declared header settlement discounts may reduce
+	// NetTotal/TaxPayable below the line sum, but never inflate them above the line sum.
 	tol := big.NewRat(int64(numLines), 100)
+	downTol := tol
 	if settlementAllowance != nil && settlementAllowance.Sign() > 0 {
-		tol = new(big.Rat).Add(tol, settlementAllowance)
+		downTol = new(big.Rat).Add(tol, settlementAllowance)
 	}
 	if checkNet && net != nil {
 		lineNet := new(big.Rat).Sub(lineCredit, lineDebit)
 		lineNet.Abs(lineNet)
-		diff := new(big.Rat).Sub(net, lineNet)
-		diff.Abs(diff)
-		if diff.Cmp(tol) > 0 {
+		minNet := new(big.Rat).Sub(lineNet, downTol)
+		maxNet := new(big.Rat).Add(lineNet, tol)
+		if net.Cmp(minNet) < 0 || net.Cmp(maxNet) > 0 {
 			issues.add(prefix+".DocumentTotals.NetTotal",
 				fmt.Sprintf("declared %s != line sum %s", formatRatExact(net), formatRatExact(lineNet)))
 		}
@@ -518,9 +519,9 @@ func checkDocumentTotalsWithLines(issues *Problems, prefix, netStr, taxStr, gros
 	if checkTax && tax != nil {
 		lineTax := new(big.Rat).Sub(taxCredit, taxDebit)
 		lineTax.Abs(lineTax)
-		diff := new(big.Rat).Sub(tax, lineTax)
-		diff.Abs(diff)
-		if diff.Cmp(tol) > 0 {
+		minTax := new(big.Rat).Sub(lineTax, downTol)
+		maxTax := new(big.Rat).Add(lineTax, tol)
+		if tax.Cmp(minTax) < 0 || tax.Cmp(maxTax) > 0 {
 			issues.add(prefix+".DocumentTotals.TaxPayable",
 				fmt.Sprintf("declared %s != computed line tax %s", formatRatExact(tax), formatRatExact(lineTax)))
 		}

@@ -55,12 +55,13 @@ func init() {
 }
 
 type service struct {
-	token string
-	sem   chan struct{}
-	mux   *http.ServeMux
-	api   huma.API
-	mcp   *mcp.Server
-	log   *slog.Logger
+	token  string
+	sem    chan struct{}
+	mcpSem chan struct{}
+	mux    *http.ServeMux
+	api    huma.API
+	mcp    *mcp.Server
+	log    *slog.Logger
 }
 
 func (s *service) acquireSlot(ctx context.Context) (func(), error) {
@@ -87,10 +88,11 @@ func newService(token string, log *slog.Logger) (*service, http.Handler) {
 	api := humago.New(mux, cfg)
 
 	s := &service{
-		token: token,
-		sem:   make(chan struct{}, maxConcurrentOps),
-		mux:   mux,
-		api:   api,
+		token:  token,
+		sem:    make(chan struct{}, maxConcurrentOps),
+		mcpSem: make(chan struct{}, maxConcurrentOps),
+		mux:    mux,
+		api:    api,
 		mcp: mcp.NewServer(&mcp.Implementation{Name: "saftd", Version: version()},
 			&mcp.ServerOptions{Instructions: instructions}),
 		log: log,
@@ -99,7 +101,10 @@ func newService(token string, log *slog.Logger) (*service, http.Handler) {
 	s.api.UseMiddleware(s.authMiddleware)
 	s.registerRoutes()
 
-	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.mcp }, nil)
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.mcp }, &mcp.StreamableHTTPOptions{
+		Stateless:                    true,
+		PropagateRequestCancellation: true,
+	})
 	mux.Handle("/mcp", s.requireToken(mcpHandler))
 
 	return s, s.logging(s.limitConcurrency(mux))
@@ -225,6 +230,14 @@ func add[I, O any](s *service, op huma.Operation, run func(context.Context, *I) 
 			OpenWorldHint:   &openWorld,
 		},
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		// Non-blocking execution gate BEFORE decoding arguments so disconnected MCP clients
+		// cannot bypass the concurrency ceiling or queue decoded 4 MiB payloads in memory.
+		select {
+		case s.mcpSem <- struct{}{}:
+			defer func() { <-s.mcpSem }()
+		default:
+			return toolError(huma.Error503ServiceUnavailable("saftd is busy processing concurrent MCP requests; retry shortly")), nil
+		}
 		in := new(I)
 		target := any(in)
 		if hasBody {

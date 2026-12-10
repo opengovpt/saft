@@ -758,8 +758,12 @@ func validateXMLStructureContext(ctx context.Context, raw []byte) (Problems, err
 				if f.leafRule.nonEmpty && val == "" {
 					ps.add(f.path, "empty element is not allowed")
 				}
-				if f.leafRule.nonZero && isZeroIntText(val) {
-					ps.add(f.path, "value 0 is not allowed")
+				if f.leafRule.nonZero {
+					if trimXMLString(val) != strings.TrimSpace(val) {
+						ps.add(f.path, "invalid non-XML whitespace in integer element")
+					} else if isZeroIntText(val) {
+						ps.add(f.path, "value 0 is not allowed")
+					}
 				}
 			} else if f.leafRule == nil {
 				// Verify all required children were present and choice exclusivity.

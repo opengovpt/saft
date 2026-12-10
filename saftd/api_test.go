@@ -498,6 +498,35 @@ func TestRound2DaemonHardening(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "unsupported XML character encoding") {
 		t.Fatalf("unsupported charset HTTP = %d: %s", resp.StatusCode, raw)
 	}
+
+	// 9. R4-1: Non-blocking MCP execution semaphore immediately rejects excess tool calls with 503
+	//    without deadlocking HTTP s.sem even if disconnected MCP sessions still occupy slots.
+	for k := 0; k < maxConcurrentOps; k++ {
+		svc.mcpSem <- struct{}{}
+	}
+	mcpCtx := context.Background()
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "r4-sem-test", Version: "0"}, nil)
+	cs, err := mcpClient.Connect(mcpCtx, &mcp.StreamableClientTransport{
+		Endpoint:   srv.URL + "/mcp",
+		HTTPClient: &http.Client{Transport: bearerTransport{token: testToken}},
+	}, nil)
+	if err != nil {
+		for k := 0; k < maxConcurrentOps; k++ {
+			<-svc.mcpSem
+		}
+		t.Fatalf("MCP connect while mcpSem full failed: %v", err)
+	}
+	toolRes, err := cs.CallTool(mcpCtx, &mcp.CallToolParams{
+		Name:      "saft_validate",
+		Arguments: map[string]any{"xml": xmlStr},
+	})
+	for k := 0; k < maxConcurrentOps; k++ {
+		<-svc.mcpSem
+	}
+	cs.Close()
+	if err != nil || !toolRes.IsError || !strings.Contains(toolRes.Content[0].(*mcp.TextContent).Text, "503") {
+		t.Fatalf("expected immediate 503 MCP tool error when mcpSem is full, got err=%v res=%+v", err, toolRes)
+	}
 }
 
 func isExitCode(err error, want int) bool {

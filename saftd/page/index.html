@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="pt-PT">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>saftd · SAF-T (PT) 1.04_01</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>saftd</h1>
+    <p class="subtitle">Auditoria local SAF-T (PT) 1.04_01 · Portaria n.º 302/2016 e Portaria n.º 363/2010</p>
+  </div>
+</header>
+
+<main>
+  <p id="offline" class="notice bad" role="alert" hidden>O saftd não responde. Se o terminou, abra-o de novo.</p>
+
+  <section id="ended" hidden>
+    <h2>O saftd está a terminar</h2>
+    <p>Deixou de correr neste computador. Pode fechar esta página.</p>
+  </section>
+
+  <section id="work">
+    <h2>Auditar ficheiro SAF-T (PT)</h2>
+    <p class="small">Tudo corre localmente, só neste computador. Nenhum ficheiro, NIF, cliente ou fatura sai para a internet. Aceita UTF-8, Windows-1252, ISO-8859-1 e ISO-8859-15.</p>
+
+    <details id="hash-options">
+      <summary>Verificação opcional de assinaturas RSA-SHA1 (Portaria n.º 363/2010)</summary>
+      <div class="options-grid">
+        <div>
+          <label for="pubkey">Chave pública RSA do programa de faturação (PEM ou certificado)</label>
+          <div class="row">
+            <input id="pubkey-file" type="file" accept=".pem,.cer,.crt,.pub,.key,text/plain" hidden>
+            <button type="button" id="pick-key" class="quiet">Carregar ficheiro .pem / .cer</button>
+            <button type="button" id="clear-key" class="quiet">Limpar</button>
+          </div>
+          <textarea id="pubkey" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----"></textarea>
+        </div>
+        <div>
+          <label for="anchors">Âncoras iniciais por série (JSON opcional, para ficheiros mensais ou plurianuais)</label>
+          <textarea id="anchors" rows="3" spellcheck="false" placeholder='{"FT A2026": "hash-do-documento-anterior"}'></textarea>
+        </div>
+        <label class="check">
+          <input id="allow-uncertified" type="checkbox">
+          <span>Permitir documentos <code>Hash="0"</code> antes do primeiro documento assinado da série</span>
+        </label>
+        <div>
+          <button type="button" id="recheck" hidden>Reanalisar ficheiro atual com estas opções</button>
+        </div>
+      </div>
+    </details>
+
+    <div id="dropzone" class="dropzone">
+      <p class="drop-title">Arraste um ficheiro XML SAF-T (PT) para aqui</p>
+      <p class="small">ou escolha um ficheiro do seu computador (até 16 MiB na página; para ficheiros maiores use <code>saftd check</code>).</p>
+      <input id="file" type="file" accept=".xml,text/xml,application/xml" hidden>
+      <button type="button" id="pick">Escolher ficheiro SAF-T</button>
+    </div>
+
+    <p id="status" class="notice" role="status" aria-live="polite" hidden></p>
+
+    <div id="result" hidden>
+      <article class="card">
+        <div class="result-head">
+          <h3 id="filename"></h3>
+          <span id="badge" class="badge"></span>
+        </div>
+        <dl id="metrics" class="metrics"></dl>
+      </article>
+
+      <article id="hashes-card" class="card" hidden>
+        <div class="result-head">
+          <h3>Assinaturas RSA-SHA1 (Portaria n.º 363/2010)</h3>
+          <span id="hash-badge" class="badge"></span>
+        </div>
+        <dl id="hash-metrics" class="metrics"></dl>
+        <div id="hash-problems-wrap" class="rows" hidden>
+          <table>
+            <thead><tr><th>Documento / Campo</th><th>Problema</th></tr></thead>
+            <tbody id="hash-problems-body"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <article id="sections-card" class="card" hidden>
+        <h3>Resumo documental e reconciliação</h3>
+        <div class="rows">
+          <table>
+            <thead>
+              <tr>
+                <th>Secção</th>
+                <th>Declarados</th>
+                <th>Encontrados</th>
+                <th>Total líquido</th>
+                <th>IVA</th>
+                <th>Total bruto</th>
+                <th>Débito / Crédito</th>
+              </tr>
+            </thead>
+            <tbody id="sections-body"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <article id="vat-card" class="card" hidden>
+        <h3>Apuramento de IVA por taxa</h3>
+        <div class="rows">
+          <table>
+            <thead>
+              <tr>
+                <th>Região</th>
+                <th>Tipo</th>
+                <th>Código</th>
+                <th>Taxa</th>
+                <th>Base débito</th>
+                <th>Base crédito</th>
+                <th>Base líquida</th>
+              </tr>
+            </thead>
+            <tbody id="vat-body"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <article id="problems-card" class="card" hidden>
+        <h3 id="problems-title"></h3>
+        <div class="rows">
+          <table>
+            <thead><tr><th>Campo</th><th>Problema</th></tr></thead>
+            <tbody id="problems-body"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <article id="recon-card" class="card" hidden>
+        <h3 id="recon-title"></h3>
+        <div class="rows">
+          <table>
+            <thead><tr><th>Campo</th><th>Divergência de reconciliação</th></tr></thead>
+            <tbody id="recon-body"></tbody>
+          </table>
+        </div>
+      </article>
+    </div>
+
+    <details id="ai">
+      <summary>Ligar uma IA neste computador</summary>
+      <p>Uma IA neste computador pode consultar as tabelas oficiais SAF-T (PT), validar ficheiros,
+      reconciliar totais, apurar o IVA por taxa e verificar cadeias de assinaturas RSA-SHA1. O saftd
+      nunca envia dados para a Autoridade Tributária nem para a internet.</p>
+      <p>No <strong>Claude Desktop</strong>, em Definições, Programador, Editar configuração, junte:</p>
+      <div class="code"><pre id="desktop"></pre><button type="button" class="quiet" data-copy="desktop">Copiar</button></div>
+      <p>No <strong>Claude Code</strong>:</p>
+      <div class="code"><pre id="code"></pre><button type="button" class="quiet" data-copy="code">Copiar</button></div>
+      <p>No <strong>Codex</strong>:</p>
+      <div class="code"><pre id="codex"></pre><button type="button" class="quiet" data-copy="codex">Copiar</button></div>
+      <p>Noutro cliente MCP que arranque programas, o comando é o caminho acima e o argumento é
+      <code>mcp</code>. O saftd tem de estar aberto antes de a IA se ligar.</p>
+      <p class="small">A IA de um fornecedor vê o que as ferramentas devolvem, incluindo NIFs, clientes
+      e valores de faturação. Antes de a ligar, confirme que as regras de confidencialidade e proteção
+      de dados da entidade o permitem.</p>
+    </details>
+  </section>
+</main>
+
+<footer>
+  <span id="version"></span>
+  <span>Projeto independente, sem ligação à Autoridade Tributária e Aduaneira (AT).</span>
+  <button type="button" id="quit" class="quiet">Terminar o saftd</button>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

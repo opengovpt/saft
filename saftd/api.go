@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"reflect"
@@ -39,29 +42,50 @@ const (
 	maxConcurrentOps = 4
 )
 
-// Never echo input values in validation errors (may contain NIFs or full SAF-T XML).
+// Never echo input values, unexpected property keys, or raw JSON decode errors
+// (may contain NIFs, customer names, or full SAF-T XML).
 func init() {
 	huma.DefaultArrayNullable = false
 	newError := huma.NewError
 	huma.NewError = func(status int, msg string, errs ...error) huma.StatusError {
-		for _, e := range errs {
+		for i, e := range errs {
 			var d *huma.ErrorDetail
 			if errors.As(e, &d) {
 				d.Value = nil
+				if d.Message == "unexpected property" {
+					d.Location = "body"
+				} else if isJSONDecodeError(d.Message) {
+					d.Message = "invalid JSON input"
+				}
+			} else if e != nil && isJSONDecodeError(e.Error()) {
+				errs[i] = &huma.ErrorDetail{Location: "body", Message: "invalid JSON input"}
 			}
+		}
+		if isJSONDecodeError(msg) {
+			msg = "invalid JSON input"
 		}
 		return newError(status, msg, errs...)
 	}
 }
 
+func isJSONDecodeError(s string) bool {
+	return strings.HasPrefix(s, "json:") ||
+		strings.Contains(s, "cannot unmarshal") ||
+		strings.Contains(s, "invalid character") ||
+		strings.Contains(s, "invalid escape") ||
+		strings.Contains(s, "unexpected end of JSON") ||
+		strings.Contains(s, "unexpected EOF")
+}
+
 type service struct {
-	token  string
-	sem    chan struct{}
-	mcpSem chan struct{}
-	mux    *http.ServeMux
-	api    huma.API
-	mcp    *mcp.Server
-	log    *slog.Logger
+	token    string
+	sem      chan struct{}
+	mcpSem   chan struct{}
+	mux      *http.ServeMux
+	unlogged func(*http.Request) bool
+	api      huma.API
+	mcp      *mcp.Server
+	log      *slog.Logger
 }
 
 func (s *service) acquireSlot(ctx context.Context) (func(), error) {
@@ -105,18 +129,22 @@ func newService(token string, log *slog.Logger) (*service, http.Handler) {
 		Stateless:                    true,
 		PropagateRequestCancellation: true,
 	})
-	mux.Handle("/mcp", s.requireToken(mcpHandler))
+	mux.Handle("/mcp", s.requireToken(validateMCPJSONBody(mcpHandler)))
 
 	return s, s.logging(s.limitConcurrency(mux))
 }
 
-// limitConcurrency acquires a semaphore slot BEFORE Huma or the MCP handler reads up to 16 MiB
-// of request body into memory, bounding concurrent memory under request floods.
+// limitConcurrency acquires a semaphore slot BEFORE Huma, /app/saft/inspect, or the MCP handler reads
+// multi-megabyte request bodies into memory, bounding concurrent memory under request floods.
 func (s *service) limitConcurrency(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost &&
+		heavyAPI := r.Method == http.MethodPost &&
 			(strings.HasPrefix(r.URL.Path, "/v1/saft/") || r.URL.Path == "/mcp") &&
-			tokenMatch(bearerToken(r.Header.Get("Authorization")), s.token) {
+			tokenMatch(bearerToken(r.Header.Get("Authorization")), s.token)
+		heavyApp := r.Method == http.MethodPost &&
+			r.URL.Path == "/app/saft/inspect" &&
+			r.Header.Get("X-Saftd-App") == "1"
+		if heavyAPI || heavyApp {
 			release, err := s.acquireSlot(r.Context())
 			if err != nil {
 				if r.Context().Err() != nil {
@@ -135,12 +163,103 @@ func (s *service) limitConcurrency(next http.Handler) http.Handler {
 	})
 }
 
+func validateMCPJSONBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.Body != nil {
+			raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+			if err != nil {
+				http.Error(w, "invalid request body", http.StatusBadRequest)
+				return
+			}
+			if int64(len(raw)) > maxBody {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if !validMCPPayload(raw) {
+				http.Error(w, "invalid JSON-RPC request", http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func validMCPPayload(raw []byte) bool {
+	if !json.Valid(raw) {
+		return false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] == '[' {
+		var msgs []json.RawMessage
+		if err := json.Unmarshal(trimmed, &msgs); err != nil || len(msgs) == 0 {
+			return false
+		}
+		for _, m := range msgs {
+			if !validMCPMessage(m) {
+				return false
+			}
+		}
+		return true
+	}
+	return validMCPMessage(trimmed)
+}
+
+func validMCPMessage(msg []byte) bool {
+	trimmed := bytes.TrimSpace(msg)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var env struct {
+		Method json.RawMessage `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return false
+	}
+	if len(env.Method) == 0 {
+		return true
+	}
+	var method string
+	if err := json.Unmarshal(env.Method, &method); err != nil {
+		return false
+	}
+	if method == "tools/call" {
+		pTrim := bytes.TrimSpace(env.Params)
+		if len(pTrim) == 0 || pTrim[0] != '{' {
+			return false
+		}
+		var p struct {
+			Name      json.RawMessage `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if err := json.Unmarshal(pTrim, &p); err != nil {
+			return false
+		}
+		var name string
+		if len(p.Name) == 0 || json.Unmarshal(p.Name, &name) != nil || name == "" {
+			return false
+		}
+		if len(p.Arguments) > 0 {
+			aTrim := bytes.TrimSpace(p.Arguments)
+			if string(aTrim) != "null" && (len(aTrim) == 0 || aTrim[0] != '{') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (s *service) authMiddleware(ctx huma.Context, next func(huma.Context)) {
 	if ctx.Operation() == nil {
 		next(ctx)
 		return
 	}
 	if !tokenMatch(bearerToken(ctx.Header("Authorization")), s.token) {
+		ctx.SetHeader("WWW-Authenticate", `Bearer realm="saftd"`)
 		huma.WriteErr(s.api, ctx, http.StatusUnauthorized, "valid bearer token required")
 		return
 	}
@@ -150,6 +269,7 @@ func (s *service) authMiddleware(ctx huma.Context, next func(huma.Context)) {
 func (s *service) requireToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !tokenMatch(bearerToken(r.Header.Get("Authorization")), s.token) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="saftd"`)
 			http.Error(w, "valid bearer token required", http.StatusUnauthorized)
 			return
 		}
@@ -162,6 +282,9 @@ func (s *service) logging(next http.Handler) http.Handler {
 		start := time.Now()
 		rw := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rw, r)
+		if s.unlogged != nil && s.unlogged(r) && rw.status < 400 {
+			return
+		}
 		s.log.Info("http", "method", r.Method, "path", r.URL.Path, "status", rw.status, "dur", time.Since(start).Round(time.Millisecond))
 	})
 }
@@ -191,10 +314,12 @@ func bearerToken(hdr string) string {
 }
 
 func tokenMatch(got, want string) bool {
-	if want == "" || len(got) != len(want) {
+	if want == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+	gh := sha256.Sum256([]byte(got))
+	wh := sha256.Sum256([]byte(want))
+	return subtle.ConstantTimeCompare(gh[:], wh[:]) == 1
 }
 
 func add[I, O any](s *service, op huma.Operation, run func(context.Context, *I) (*O, error)) {
@@ -257,7 +382,16 @@ func add[I, O any](s *service, op huma.Operation, run func(context.Context, *I) 
 		res := &huma.ValidateResult{}
 		huma.Validate(reg, rules, huma.NewPathBuffer(make([]byte, 0, 128), 0), huma.ModeWriteToServer, raw, res)
 		if len(res.Errors) > 0 {
-			return toolError(huma.Error422UnprocessableEntity("validation failed", res.Errors...)), nil
+			se := huma.Error422UnprocessableEntity("validation failed", res.Errors...)
+			var m *huma.ErrorModel
+			if errors.As(se, &m) {
+				for _, d := range m.Errors {
+					if d != nil && d.Message == "unexpected property" {
+						d.Location = ""
+					}
+				}
+			}
+			return toolError(se), nil
 		}
 		if err := json.Unmarshal(args, target); err != nil {
 			return toolError(huma.Error400BadRequest("the arguments do not fit the tool's input")), nil

@@ -12,8 +12,8 @@ endorsed by the Autoridade Tributária e Aduaneira (AT) or the Government of Por
 ## On your own computer
 
 `saftd` runs directly on your computer with a local Portuguese browser page — no Go installation needed.
-Download the file for your computer from the [latest release](https://github.com/opengovpt/saft/releases)
-(once published) or build from source (`cd saftd && go build .`):
+Download the file for your computer from the [latest release](https://github.com/opengovpt/saft/releases/latest)
+or install with Go (`go install github.com/opengovpt/saft/saftd@latest`):
 
 | Computer | File |
 | --- | --- |
@@ -99,8 +99,8 @@ an HTTP API (OpenAPI 3.1 / 3.0.3, 16 MiB body cap, bounded concurrency), a state
 with 4 MiB Streamable HTTP transport cap + stdio `saftd mcp`), and a terminal auditor (`saftd check`,
 exit codes `0` valid / `1` validation failed / `2` operational error).
 
-Note: until library `v0.1.0` is tagged, `saftd/go.mod` uses a local `replace` against `..`, so run it
-from a clone of this repository. The interactive `/docs` viewer loads Stoplight Elements from `unpkg.com`.
+Install with `go install github.com/opengovpt/saft/saftd@latest` or run from a clone of this repository.
+The interactive `/docs` viewer loads Stoplight Elements from `unpkg.com`.
 
 ```sh
 cd saftd

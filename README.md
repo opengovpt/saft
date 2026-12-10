@@ -42,7 +42,7 @@ containers should pass an explicit subcommand such as `saftd check` or `saftd se
   SAF-T XML, NIF, customer record, or ledger ever leaves your computer.
 - `saftd app` is meant for your own personal computer (not a shared multi-user host). It writes a
   per-run random bearer token to `saftd/app.json` inside your OS user configuration directory
-  (`~/.config/saftd/app.json` on Linux, `~/Library/Application Support/saftd/app.json` on macOS,
+  (`$XDG_CONFIG_HOME/saftd/app.json` or `~/.config/saftd/app.json` on Linux, `~/Library/Application Support/saftd/app.json` on macOS,
   `%AppData%\saftd\app.json` on Windows; mode `0600` on Unix) so `saftd mcp` connects with zero
   tokens or flags — checking an HMAC proof-of-life before sending the token.
 - Copy-paste snippets under **«Ligar uma IA neste computador»** connect Claude Desktop, Claude Code,

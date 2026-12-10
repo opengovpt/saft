@@ -28,7 +28,7 @@ let lastFile = null; // {name, xmlBase64}
 let pubKeyBase64 = '';
 
 function quoted(path) {
-  if (/^[\w/.:\\-]+$/.test(path)) return path;
+  if (/^[\w/.:-]+$/.test(path) || /^([A-Za-z]:\\|\\\\)[\w\\/.:-]+$/.test(path)) return path;
   if (/^[A-Za-z]:\\/.test(path) || path.startsWith('\\\\')) return '"' + path + '"';
   return "'" + path.replace(/'/g, "'\\''") + "'";
 }

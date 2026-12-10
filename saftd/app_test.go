@@ -1,16 +1,19 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -277,13 +280,30 @@ func TestAppInspectWindows1252HashesAndQuit(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("inspect Windows-1252 SAF-T: %d %s", resp.StatusCode, body)
 	}
-	// Also verify raw binary DER key via publicKeyBase64 (e.g. binary .cer file picked in browser).
+	// Also verify raw binary DER key and raw X.509 DER .cer certificate via publicKeyBase64.
 	derResp, derBody := postApp("/app/saft/inspect", map[string]any{
 		"xmlBase64":       base64.StdEncoding.EncodeToString(win1252.Bytes()),
 		"publicKeyBase64": base64.StdEncoding.EncodeToString(pubDER),
 	})
 	if derResp.StatusCode != http.StatusOK || !strings.Contains(string(derBody), `"valid":true`) {
 		t.Fatalf("inspect with binary DER publicKeyBase64: %d %s", derResp.StatusCode, derBody)
+	}
+	certTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "OpenGovSAFT Test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, certTmpl, certTmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create self-signed X.509 DER cert: %v", err)
+	}
+	certResp, certBody := postApp("/app/saft/inspect", map[string]any{
+		"xmlBase64":       base64.StdEncoding.EncodeToString(win1252.Bytes()),
+		"publicKeyBase64": base64.StdEncoding.EncodeToString(certDER),
+	})
+	if certResp.StatusCode != http.StatusOK || !strings.Contains(string(certBody), `"valid":true`) || !strings.Contains(string(certBody), `"checked":1`) {
+		t.Fatalf("inspect with X.509 DER .cer publicKeyBase64: %d %s", certResp.StatusCode, certBody)
 	}
 	if resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("Cross-Origin-Resource-Policy") != "same-origin" {
 		t.Errorf("missing security headers: cc=%q corp=%q", resp.Header.Get("Cache-Control"), resp.Header.Get("Cross-Origin-Resource-Policy"))
@@ -593,6 +613,133 @@ func TestTokenValidationURLChecksScrubbingAndRelayReconnect(t *testing.T) {
 		if strings.Contains(string(mb), "509876543") {
 			t.Errorf("%s leaked PII in MCP response (HTTP %d): %s", tc.name, mresp.StatusCode, mb)
 		}
+	}
+
+	// 4b. Map keys under initialHashes must never be echoed back in validation errors.
+	ihReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/saft/verify-hashes",
+		strings.NewReader(`{"xml":"<x/>","publicKeyPEM":"k","initialHashes":{"SECRET-NIF-509876543":123}}`))
+	ihReq.Header.Set("Content-Type", "application/json")
+	ihReq.Header.Set("Authorization", "Bearer "+testToken)
+	ihResp, err := http.DefaultClient.Do(ihReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ihBody, _ := io.ReadAll(ihResp.Body)
+	ihResp.Body.Close()
+	if strings.Contains(string(ihBody), "509876543") || strings.Contains(string(ihBody), "SECRET-NIF") {
+		t.Errorf("initialHashes map key leaked in HTTP %d response: %s", ihResp.StatusCode, ihBody)
+	}
+
+	// 4c. Real SEP-2575 (2026-07-28) subscriptions/listen SSE streams commit headers immediately,
+	// do NOT starve heavy SAF-T slots even with 4+ streams open, and cap spoofed >2 KiB listen bodies at 413.
+	const sepMeta = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}`
+	listenCtx, listenCancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer listenCancel()
+	var openStreams []*http.Response
+	defer func() {
+		listenCancel()
+		for _, r := range openStreams {
+			r.Body.Close()
+		}
+	}()
+	for i := 0; i < maxConcurrentOps+1; i++ {
+		lReq, _ := http.NewRequestWithContext(listenCtx, http.MethodPost, srv.URL+"/mcp", strings.NewReader(
+			`{"jsonrpc":"2.0","id":7,"method":"subscriptions/listen","params":{`+sepMeta+`,"notifications":{"toolsListChanged":true}}}`))
+		lReq.Header.Set("Content-Type", "application/json")
+		lReq.Header.Set("Accept", "application/json, text/event-stream")
+		lReq.Header.Set("Authorization", "Bearer "+testToken)
+		lReq.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+		lReq.Header.Set("Mcp-Method", "subscriptions/listen")
+		lResp, err := http.DefaultClient.Do(lReq)
+		if err != nil {
+			t.Fatalf("subscriptions/listen #%d hung or failed: %v", i+1, err)
+		}
+		openStreams = append(openStreams, lResp)
+		if lResp.StatusCode != http.StatusOK || !strings.HasPrefix(lResp.Header.Get("Content-Type"), "text/event-stream") {
+			t.Fatalf("listen #%d: want 200 text/event-stream, got %d %q", i+1, lResp.StatusCode, lResp.Header.Get("Content-Type"))
+		}
+		sc := bufio.NewScanner(lResp.Body)
+		acked := false
+		for sc.Scan() {
+			if strings.Contains(sc.Text(), "notifications/subscriptions/acknowledged") {
+				acked = true
+				break
+			}
+		}
+		if !acked {
+			t.Fatalf("listen #%d: acknowledged event not flushed before deadline: %v", i+1, sc.Err())
+		}
+	}
+	// With maxConcurrentOps+1 open SSE streams, POST /v1/saft/validate must still succeed immediately (not 503).
+	valReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/saft/validate", strings.NewReader(`{"xml":"<AuditFile/>"}`))
+	valReq.Header.Set("Content-Type", "application/json")
+	valReq.Header.Set("Authorization", "Bearer "+testToken)
+	valResp, err := http.DefaultClient.Do(valReq)
+	if err != nil {
+		t.Fatalf("validate while listen streams open: %v", err)
+	}
+	valResp.Body.Close()
+	if valResp.StatusCode == http.StatusServiceUnavailable {
+		t.Fatalf("open subscriptions/listen streams starved /v1/saft/validate (HTTP 503)")
+	}
+	// Spoofed >2 KiB body with Mcp-Method: subscriptions/listen must be rejected with 413.
+	bigListenReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/mcp", strings.NewReader(`{"pad":"`+strings.Repeat("a", mcpListenMaxBody+64)+`"}`))
+	bigListenReq.Header.Set("Content-Type", "application/json")
+	bigListenReq.Header.Set("Accept", "application/json, text/event-stream")
+	bigListenReq.Header.Set("Authorization", "Bearer "+testToken)
+	bigListenReq.Header.Set("Mcp-Method", "subscriptions/listen")
+	bigListenResp, err := http.DefaultClient.Do(bigListenReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigListenResp.Body.Close()
+	if bigListenResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized subscriptions/listen status = %d, want 413", bigListenResp.StatusCode)
+	}
+	listenCancel()
+	for _, r := range openStreams {
+		r.Body.Close()
+	}
+	openStreams = nil
+
+	// 4d. 4xx JSON-RPC protocol negotiation (-32022) preserves 400 application/json, 64-bit id, and data.supported while scrubbing data.requested.
+	badVer := "2099-NIF-509876543"
+	negReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/mcp", strings.NewReader(
+		`{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"`+badVer+`"}}}`))
+	negReq.Header.Set("Content-Type", "application/json")
+	negReq.Header.Set("Accept", "application/json, text/event-stream")
+	negReq.Header.Set("Mcp-Protocol-Version", badVer)
+	negReq.Header.Set("Mcp-Method", "tools/list")
+	negReq.Header.Set("Authorization", "Bearer "+testToken)
+	negResp, err := http.DefaultClient.Do(negReq)
+	if err != nil {
+		t.Fatalf("-32022 request: %v", err)
+	}
+	negBody, _ := io.ReadAll(negResp.Body)
+	negResp.Body.Close()
+	if negResp.StatusCode != http.StatusBadRequest || !strings.HasPrefix(negResp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("-32022: want 400 application/json, got %d %q: %s", negResp.StatusCode, negResp.Header.Get("Content-Type"), negBody)
+	}
+	if strings.Contains(string(negBody), "509876543") {
+		t.Fatalf("-32022 leaked requested version: %s", negBody)
+	}
+	if !strings.Contains(string(negBody), `"id":9007199254740993`) {
+		t.Fatalf("-32022 lost 64-bit id: %s", negBody)
+	}
+	var negMsg struct {
+		Error struct {
+			Code int                        `json:"code"`
+			Data map[string]json.RawMessage `json:"data"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(negBody, &negMsg); err != nil || negMsg.Error.Code != -32022 {
+		t.Fatalf("-32022 bad JSON-RPC error: err=%v body=%s", err, negBody)
+	}
+	if _, ok := negMsg.Error.Data["supported"]; !ok {
+		t.Fatalf("-32022 dropped data.supported: %s", negBody)
+	}
+	if _, ok := negMsg.Error.Data["requested"]; ok {
+		t.Fatalf("-32022 kept data.requested: %s", negBody)
 	}
 
 	// 5. Gated stateful relay reconnect & cur == nil outage recovery.

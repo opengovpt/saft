@@ -16,7 +16,9 @@ import (
 )
 
 // stdio relays a running saftd's MCP tools over stdin and stdout for AI clients that start tools as programs.
-// Given neither SAFTD_TOKEN nor --url, it finds saftd app running on this computer via ~/.config/saftd/app.json.
+// Given neither SAFTD_TOKEN nor --url, it finds saftd app running on this computer via the app.json note in
+// os.UserConfigDir() (e.g. ~/.config/saftd/app.json on Linux, ~/Library/Application Support/saftd/app.json on macOS,
+// %AppData%\saftd\app.json on Windows).
 func stdio(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
 	address := fs.String("url", "http://127.0.0.1:8080/mcp", "the running saftd's MCP address")
@@ -189,10 +191,16 @@ type toSaftd struct {
 func (t toSaftd) RoundTrip(r *http.Request) (*http.Response, error) {
 	n, err := t.find(r.Context())
 	if err != nil {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
 		return nil, err
 	}
 	u, err := url.Parse(n.URL)
 	if err != nil {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
 		return nil, err
 	}
 	r = r.Clone(r.Context())

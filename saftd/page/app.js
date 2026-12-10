@@ -25,10 +25,11 @@ const BASES = {
 const MAX_XML_BYTES = 16 * 1024 * 1024;
 let ended = false;
 let lastFile = null; // {name, xmlBase64}
+let pubKeyBase64 = '';
 
 function quoted(path) {
   if (/^[\w/.:\\-]+$/.test(path)) return path;
-  if (path.includes('\\')) return '"' + path + '"';
+  if (/^[A-Za-z]:\\/.test(path) || path.startsWith('\\\\')) return '"' + path + '"';
   return "'" + path.replace(/'/g, "'\\''") + "'";
 }
 
@@ -93,7 +94,7 @@ function renderReport(fileName, data) {
     (data.reconciliationIssues ? data.reconciliationIssues.length : 0) +
     (data.hashes && data.hashes.problems ? data.hashes.problems.length : 0);
   if (data.valid) {
-    badge.textContent = 'Válido';
+    badge.textContent = data.hashes ? 'Válido (estrutura e assinaturas)' : 'Válido (sem verificação de assinaturas)';
     badge.className = 'badge ok';
   } else {
     badge.textContent = totalErrs === 1 ? '1 problema encontrado' : totalErrs + ' problemas encontrados';
@@ -239,7 +240,8 @@ async function runInspect() {
   const anchorsText = $('anchors').value.trim();
   const allowUncert = $('allow-uncertified').checked;
 
-  if (pub) payload.publicKeyPEM = pub;
+  if (pubKeyBase64) payload.publicKeyBase64 = pubKeyBase64;
+  else if (pub) payload.publicKeyPEM = pub;
   if (anchorsText) {
     try {
       const parsed = JSON.parse(anchorsText);
@@ -278,7 +280,7 @@ async function handleFile(file) {
   if (!file) return;
   if (file.size > MAX_XML_BYTES) {
     $('result').hidden = true;
-    setStatus('O ficheiro ultrapassa o limite de 16 MiB da página. Para ficheiros maiores, use «saftd check ficheiro.xml».', 'bad');
+    setStatus('O ficheiro ultrapassa o limite de 16 MiB da página. Para ficheiros maiores, use «saftd check --max-bytes 268435456 ficheiro.xml».', 'bad');
     return;
   }
   setStatus('A ler ' + file.name + '…', '');
@@ -321,14 +323,33 @@ fileInput.addEventListener('change', () => {
 const keyInput = $('pubkey-file');
 $('pick-key').addEventListener('click', () => keyInput.click());
 $('clear-key').addEventListener('click', () => {
+  pubKeyBase64 = '';
   $('pubkey').value = '';
+  $('pubkey-name').textContent = '';
   $('anchors').value = '';
   $('allow-uncertified').checked = false;
 });
 keyInput.addEventListener('change', async () => {
-  if (keyInput.files && keyInput.files[0]) {
-    $('pubkey').value = await keyInput.files[0].text();
+  const f = keyInput.files && keyInput.files[0];
+  if (f) {
+    const buf = new Uint8Array(await f.arrayBuffer());
+    const text = new TextDecoder('utf-8', {fatal: false}).decode(buf);
+    if (text.includes('-----BEGIN ')) {
+      pubKeyBase64 = '';
+      $('pubkey').value = text;
+      $('pubkey-name').textContent = f.name + ' (PEM)';
+    } else {
+      pubKeyBase64 = bytesToBase64(buf);
+      $('pubkey').value = '';
+      $('pubkey-name').textContent = f.name + ' (DER binário carregado)';
+    }
     keyInput.value = '';
+  }
+});
+$('pubkey').addEventListener('input', () => {
+  if ($('pubkey').value.trim()) {
+    pubKeyBase64 = '';
+    $('pubkey-name').textContent = '';
   }
 });
 $('recheck').addEventListener('click', () => runInspect());

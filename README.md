@@ -26,22 +26,28 @@ The binaries are not code-signed: Windows SmartScreen asks for confirmation ("Mo
 and macOS Gatekeeper asks you to allow the app in System Settings -> Privacy & Security on the first run.
 Verify downloads against `SHA256SUMS`.
 
-Open `saftd` (no arguments needed; equivalent to `saftd app`):
+Open `saftd` (running `saftd` with no arguments starts `saftd app` and opens your browser; scripts and
+containers should pass an explicit subcommand such as `saftd check` or `saftd serve`):
 
 - Listens **only on this computer** (`127.0.0.1:8080`, or a free local port if busy) and opens a local
   Portuguese audit page in your browser.
 - Drag-and-drop any SAF-T (PT) XML file (up to 16 MiB on the page, preserving UTF-8, Windows-1252,
-  ISO-8859-1, and ISO-8859-15 byte-for-byte; use `saftd check` for larger multi-hundred-MiB annual exports).
+  ISO-8859-1, and ISO-8859-15 byte-for-byte; use `saftd check --max-bytes 268435456 file.xml` for larger
+  annual exports above the default 64 MiB CLI limit).
 - Inspect XSD 1.1 validation errors, header-total reconciliation issues, exact rational-arithmetic VAT
-  breakdowns, and optional Portaria n.º 363/2010 RSA-SHA1 signature chain verification (`.pem`/`.cer`
-  public key + optional monthly/multiannual `initialHashes` anchors).
-- Everything runs locally with strict CSP (`default-src 'none'`) and zero external requests. No SAF-T
-  XML, NIF, customer record, or ledger ever leaves your computer.
+  breakdowns, and optional Portaria n.º 363/2010 RSA-SHA1 signature chain verification (PEM or binary
+  DER `.cer` public key + optional monthly/multiannual `initialHashes` anchors).
+- The local page itself runs with strict CSP (`default-src 'none'`) and makes zero external requests
+  (if you manually open `/docs`, that OpenAPI viewer loads Stoplight Elements from `unpkg.com`). No
+  SAF-T XML, NIF, customer record, or ledger ever leaves your computer.
 - `saftd app` is meant for your own personal computer (not a shared multi-user host). It writes a
-  per-run random bearer token to `~/.config/saftd/app.json` (`0600`) so `saftd mcp` connects with zero
+  per-run random bearer token to `saftd/app.json` inside your OS user configuration directory
+  (`~/.config/saftd/app.json` on Linux, `~/Library/Application Support/saftd/app.json` on macOS,
+  `%AppData%\saftd\app.json` on Windows; mode `0600` on Unix) so `saftd mcp` connects with zero
   tokens or flags — checking an HMAC proof-of-life before sending the token.
 - Copy-paste snippets under **«Ligar uma IA neste computador»** connect Claude Desktop, Claude Code,
-  or Codex (`<path-to-saftd> mcp`).
+  or Codex (`<path-to-saftd> mcp`). If building from source, copy snippets from a built binary
+  (`go build .`) rather than `go run . app` whose temporary binary path disappears on exit.
 - Close the window or click **«Terminar o saftd»** to shut down cleanly and remove `app.json`.
 
 ## The Go library (`github.com/opengovpt/saft`)
@@ -104,8 +110,9 @@ go run . app
 
 # Validate, reconcile, optionally verify RSA-SHA1 hashes, and summarize from the terminal
 # Exit codes: 0 = valid, 1 = SAF-T validation failed, 2 = usage/IO/parse error
+# Default --max-bytes is 64 MiB; raise it (e.g. 268435456 for 256 MiB) for large annual exports
 go run . check [--pub software-pubkey.pem] [--additional-pub vendor-pubkey.pem] \
-  [--initial-hashes anchors.json] [--allow-uncertified] [--max-bytes 67108864] ../saft-2026-03.xml
+  [--initial-hashes anchors.json] [--allow-uncertified] [--max-bytes 268435456] ../saft-2026-03.xml
 
 # Serve HTTP API (OpenAPI) + MCP for multi-user or network hosts (put TLS in front)
 export SAFTD_TOKEN=$(openssl rand -hex 24)
@@ -140,8 +147,9 @@ Biblioteca de código aberto, em Go, e auditor local (`saftd`) para o ficheiro *
   apuramento exato de IVA por taxa, validar opcionalmente a cadeia de assinaturas RSA-SHA1 com a chave
   pública do programa de faturação e ligar assistentes de IA (Claude Desktop, Claude Code, Codex) via
   MCP sem configurar tokens. Tudo corre só no seu computador; nenhum ficheiro sai para a internet.
-- **Na linha de comandos (`saftd check`).** Suporta ficheiros de grandes dimensões (ex. exportações
-  anuais acima de 100 MiB) com códigos de saída `0` (válido), `1` (erros SAF-T) e `2` (erro operacional).
+- **Na linha de comandos (`saftd check`).** Suporta ficheiros de grandes dimensões (limite por omissão
+  de 64 MiB; passe `--max-bytes 268435456` para exportações anuais acima de 100 MiB) com códigos de saída
+  `0` (válido), `1` (erros SAF-T) e `2` (erro operacional).
 - **Biblioteca Go (`github.com/opengovpt/saft`).** Sem dependências externas: `Read`, `Write`, `Check`
   (incluindo validações de NIF, ATCUD, `<xs:unique>`, `<xs:keyref>` e `<xs:assert>`), `Summarize`
   (aritmética racional exata) e `SignHash` / `VerifyHashes` (Portaria n.º 363/2010).

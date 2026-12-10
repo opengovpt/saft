@@ -79,6 +79,7 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 	ctx, quit := context.WithCancel(ctx)
 	defer quit()
 	s, h := newService(secret(), log)
+	s.appMode = true
 	a := &app{s: s, log: log, quit: quit}
 	a.routes()
 
@@ -209,6 +210,7 @@ func (a *app) routes() {
 
 func answer(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
@@ -254,6 +256,7 @@ func (a *app) inspectSAFT(w http.ResponseWriter, r *http.Request) {
 		XMLBase64               string            `json:"xmlBase64,omitempty"`
 		XML                     string            `json:"xml,omitempty"`
 		PublicKeyPEM            string            `json:"publicKeyPEM,omitempty"`
+		PublicKeyBase64         string            `json:"publicKeyBase64,omitempty"`
 		AdditionalPublicKeysPEM []string          `json:"additionalPublicKeysPEM,omitempty"`
 		InitialHashes           map[string]string `json:"initialHashes,omitempty"`
 		AllowUncertified        bool              `json:"allowUncertified,omitempty"`
@@ -267,12 +270,14 @@ func (a *app) inspectSAFT(w http.ResponseWriter, r *http.Request) {
 	case in.XMLBase64 != "":
 		var err error
 		rawXML, err = base64.StdEncoding.DecodeString(in.XMLBase64)
+		in.XMLBase64 = "" // release base64 copy before parsing & hashing
 		if err != nil {
 			answer(w, http.StatusBadRequest, appError{Detail: "invalid base64 XML payload"})
 			return
 		}
 	case in.XML != "":
 		rawXML = []byte(in.XML)
+		in.XML = ""
 	default:
 		answer(w, http.StatusBadRequest, appError{Detail: "SAF-T XML document is required"})
 		return
@@ -282,13 +287,26 @@ func (a *app) inspectSAFT(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var pubBytes []byte
+	switch {
+	case strings.TrimSpace(in.PublicKeyBase64) != "":
+		var err error
+		pubBytes, err = base64.StdEncoding.DecodeString(strings.TrimSpace(in.PublicKeyBase64))
+		if err != nil {
+			answer(w, http.StatusUnprocessableEntity, appError{Detail: "invalid base64 RSA public key"})
+			return
+		}
+	case strings.TrimSpace(in.PublicKeyPEM) != "":
+		pubBytes = []byte(in.PublicKeyPEM)
+	}
+
 	var pub *rsa.PublicKey
 	var addKeys []*rsa.PublicKey
-	if strings.TrimSpace(in.PublicKeyPEM) != "" {
+	if len(pubBytes) > 0 {
 		var err error
-		pub, err = saft.ParseRSAPublicKey([]byte(in.PublicKeyPEM))
+		pub, err = saft.ParseRSAPublicKey(pubBytes)
 		if err != nil {
-			answer(w, http.StatusUnprocessableEntity, appError{Detail: "invalid RSA public key PEM"})
+			answer(w, http.StatusUnprocessableEntity, appError{Detail: "invalid RSA public key (PEM or DER)"})
 			return
 		}
 		if len(in.AdditionalPublicKeysPEM) > saft.MaxAdditionalKeys {
@@ -304,7 +322,7 @@ func (a *app) inspectSAFT(w http.ResponseWriter, r *http.Request) {
 			addKeys = append(addKeys, ak)
 		}
 	} else if len(in.InitialHashes) > 0 || in.AllowUncertified || len(in.AdditionalPublicKeysPEM) > 0 {
-		answer(w, http.StatusUnprocessableEntity, appError{Detail: "RSA public key PEM is required when hash options are set"})
+		answer(w, http.StatusUnprocessableEntity, appError{Detail: "RSA public key is required when hash options are set"})
 		return
 	}
 

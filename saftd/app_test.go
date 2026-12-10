@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ func testSaftdApp(t *testing.T) (*app, string, *bytes.Buffer, context.Context) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	s, h := newService(testToken, logger)
+	s.appMode = true
 	ctx, quit := context.WithCancel(context.Background())
 	t.Cleanup(quit)
 	a := &app{s: s, log: logger, quit: quit}
@@ -275,6 +277,14 @@ func TestAppInspectWindows1252HashesAndQuit(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("inspect Windows-1252 SAF-T: %d %s", resp.StatusCode, body)
 	}
+	// Also verify raw binary DER key via publicKeyBase64 (e.g. binary .cer file picked in browser).
+	derResp, derBody := postApp("/app/saft/inspect", map[string]any{
+		"xmlBase64":       base64.StdEncoding.EncodeToString(win1252.Bytes()),
+		"publicKeyBase64": base64.StdEncoding.EncodeToString(pubDER),
+	})
+	if derResp.StatusCode != http.StatusOK || !strings.Contains(string(derBody), `"valid":true`) {
+		t.Fatalf("inspect with binary DER publicKeyBase64: %d %s", derResp.StatusCode, derBody)
+	}
 	if resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("Cross-Origin-Resource-Policy") != "same-origin" {
 		t.Errorf("missing security headers: cc=%q corp=%q", resp.Header.Get("Cache-Control"), resp.Header.Get("Cross-Origin-Resource-Policy"))
 	}
@@ -506,4 +516,134 @@ func TestAppNoteLifecycleProofOfLifeAndMCPDiscovery(t *testing.T) {
 	if !fellBack {
 		t.Fatal("runApp did not fall back to a free port when default appAddr was busy")
 	}
+}
+
+func TestTokenValidationURLChecksScrubbingAndRelayReconnect(t *testing.T) {
+	// 1. validateToken & isPeriodicToken
+	if err := validateToken(testToken); err != nil {
+		t.Fatalf("valid token rejected: %v", err)
+	}
+	for _, bad := range []string{
+		"short",
+		" " + testToken,
+		testToken + " ",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaa",
+		strings.Repeat("abcdef", 4),
+		"valid-token-0123456789\nabc",
+	} {
+		if err := validateToken(bad); err == nil {
+			t.Errorf("validateToken unexpectedly accepted %q", bad)
+		}
+	}
+
+	// 2. checkMCPURL
+	for _, okURL := range []string{"https://saft.example.com/mcp", "http://127.0.0.1:8080/mcp", "http://localhost:8080/mcp", "http://[::1]:8080/mcp"} {
+		if err := checkMCPURL(okURL); err != nil {
+			t.Errorf("checkMCPURL(%q) = %v, want nil", okURL, err)
+		}
+	}
+	for _, badURL := range []string{"http://example.com/mcp", "ftp://127.0.0.1/mcp", "http:///mcp"} {
+		if err := checkMCPURL(badURL); err == nil {
+			t.Errorf("checkMCPURL(%q) = nil, want error", badURL)
+		}
+	}
+
+	// 3. In serve mode (appMode == false), unauthenticated POST /app/saft/inspect must NOT consume s.sem.
+	svc, handler := newService(testToken, slog.New(slog.DiscardHandler))
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	for i := 0; i < maxConcurrentOps; i++ {
+		svc.sem <- struct{}{}
+	}
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/app/saft/inspect", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Saftd-App", "1")
+	resp, err := http.DefaultClient.Do(req)
+	for i := 0; i < maxConcurrentOps; i++ {
+		<-svc.sem
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("serve-mode POST /app/saft/inspect while sem full = %d, want 404 (not 503)", resp.StatusCode)
+	}
+
+	// 4. scrubMCPErrors blocks all SDK error echoes (duplicate case-folded Method, _meta, initialize, malformed JSON).
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"malformed JSON", `{"jsonrpc":"2.0", NIF-509876543`},
+		{"duplicate case-folded Method", `{"jsonrpc":"2.0","id":1,"method":"tools/call","Method":"ping","params":{"name":5,"arguments":{"xml":"NIF-509876543"}}}`},
+		{"bad _meta", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"saft_validate","_meta":5,"arguments":{"xml":"NIF-509876543"}}}`},
+		{"string initialize params", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":"NIF-509876543"}`},
+	} {
+		mreq, _ := http.NewRequest(http.MethodPost, srv.URL+"/mcp", strings.NewReader(tc.body))
+		mreq.Header.Set("Content-Type", "application/json")
+		mreq.Header.Set("Accept", "application/json, text/event-stream")
+		mreq.Header.Set("Authorization", "Bearer "+testToken)
+		mresp, err := http.DefaultClient.Do(mreq)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		mb, _ := io.ReadAll(mresp.Body)
+		mresp.Body.Close()
+		if strings.Contains(string(mb), "509876543") {
+			t.Errorf("%s leaked PII in MCP response (HTTP %d): %s", tc.name, mresp.StatusCode, mb)
+		}
+	}
+
+	// 5. Gated stateful relay reconnect & cur == nil outage recovery.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	var rejectInit atomic.Bool
+	sTmp, _ := newService(testToken, slog.New(slog.DiscardHandler))
+	shortMCP := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return sTmp.mcp }, &mcp.StreamableHTTPOptions{
+		MaxRequestBodyBytes: mcpMaxBody,
+		SessionTimeout:      150 * time.Millisecond,
+	})
+	gated := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rejectInit.Load() && r.Header.Get("Mcp-Session-Id") == "" {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		shortMCP.ServeHTTP(w, r)
+	})
+	hs := &http.Server{Handler: sTmp.requireToken(gated)}
+	go func() { _ = hs.Serve(ln) }()
+	defer hs.Close()
+
+	rctx, rcancel := context.WithCancel(context.Background())
+	defer rcancel()
+	cT, sT := mcp.NewInMemoryTransports()
+	done := make(chan error, 1)
+	go func() { done <- relay(rctx, at("http://"+addr, testToken), sT) }()
+	mc := mcp.NewClient(&mcp.Implementation{Name: "saftd-recon", Version: "0"}, nil)
+	cs, err := mc.Connect(rctx, cT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1, err := cs.CallTool(rctx, &mcp.CallToolParams{Name: "saft_list_codes"}); err != nil || r1.IsError {
+		t.Fatalf("call 1: err=%v res=%+v", err, r1)
+	}
+	time.Sleep(300 * time.Millisecond)
+	rejectInit.Store(true)
+	if _, err := cs.CallTool(rctx, &mcp.CallToolParams{Name: "saft_list_codes"}); err == nil {
+		t.Fatal("expected error on expired session + rejected init")
+	}
+	if _, err := cs.CallTool(rctx, &mcp.CallToolParams{Name: "saft_list_codes"}); err == nil {
+		t.Fatal("expected error while cs == nil")
+	}
+	rejectInit.Store(false)
+	if r3, err := cs.CallTool(rctx, &mcp.CallToolParams{Name: "saft_list_codes"}); err != nil || r3.IsError {
+		t.Fatalf("recovery from nil session failed: err=%v res=%+v", err, r3)
+	}
+	cs.Close()
+	rcancel()
+	<-done
 }

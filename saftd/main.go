@@ -247,6 +247,9 @@ func runCheck(ctx context.Context, args []string) error {
 
 	af, err := readSAFT(ctx, r, *maxBytes)
 	if err != nil {
+		if errors.Is(err, saft.ErrTooLarge) {
+			return &exitError{code: 2, err: fmt.Errorf("%w (pass --max-bytes with a larger byte limit)", err)}
+		}
 		return &exitError{code: 2, err: err}
 	}
 	if err := ctx.Err(); err != nil {

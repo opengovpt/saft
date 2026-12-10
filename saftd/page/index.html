@@ -32,11 +32,12 @@
       <summary>Verificação opcional de assinaturas RSA-SHA1 (Portaria n.º 363/2010)</summary>
       <div class="options-grid">
         <div>
-          <label for="pubkey">Chave pública RSA do programa de faturação (PEM ou certificado)</label>
+          <label for="pubkey">Chave pública RSA do programa de faturação (PEM ou certificado DER/PEM)</label>
           <div class="row">
-            <input id="pubkey-file" type="file" accept=".pem,.cer,.crt,.pub,.key,text/plain" hidden>
+            <input id="pubkey-file" type="file" accept=".pem,.cer,.crt,.der,.pub,.key,text/plain" hidden>
             <button type="button" id="pick-key" class="quiet">Carregar ficheiro .pem / .cer</button>
             <button type="button" id="clear-key" class="quiet">Limpar</button>
+            <span id="pubkey-name" class="small"></span>
           </div>
           <textarea id="pubkey" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----"></textarea>
         </div>
